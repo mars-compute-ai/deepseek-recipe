@@ -63,6 +63,10 @@ class InferenceBackend:
         """The backend and its version, written into every access log line."""
         raise NotImplementedError
 
+    def warmup_report(self) -> dict | None:
+        """The start-up warm-up's state and what it ran, or None for a backend without one."""
+        return None
+
     async def flush_cache(self) -> int:
         """Drop every cached prefix.
 

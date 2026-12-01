@@ -211,6 +211,7 @@ class Service:
                 "deployment": self._config.deployment,
                 "backend": self._backend.describe(),
                 **self._config.map_info,
+                "warmup": self._backend.warmup_report(),
             },
         )
 
@@ -234,7 +235,9 @@ class Service:
         if failure is not None:
             return JSONResponse({"status": "failed", "detail": failure}, status_code=self.STATUS_INTERNAL)
         if not self._backend.is_ready():
-            return JSONResponse({"status": "starting"}, status_code=self.STATUS_UNAVAILABLE)
+            warmup = self._backend.warmup_report()
+            state = "warming" if warmup is not None and warmup["state"] == "running" else "starting"
+            return JSONResponse({"status": state, "warmup": warmup}, status_code=self.STATUS_UNAVAILABLE)
         return JSONResponse({"status": "ok", "backend": self._backend.describe()})
 
     def _make_handler(self, protocol: Protocol):

@@ -1,10 +1,13 @@
 import asyncio
 import json
 import logging
+import random
 import time
 import multiprocessing
 import threading
+import uuid
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from dataclasses import replace
 from deepseek_recipe import InferenceChunk
 from deepseek_recipe import InferenceFinishReason
@@ -24,6 +27,51 @@ from deepinfer_server.engine_rank import TokenEvent
 
 class BackendError(RuntimeError):
     """The engine failed or rejected a request."""
+
+
+@dataclass(frozen=True)
+class WarmupConfig:
+    """The internal requests the backend runs before it reports ready, so every kernel shape the benchmarks reach is compiled.
+
+    Attributes:
+        list_prefill_lengths: prompt lengths prefilled once on every prompt rank, one per TTFT bucket
+        decode_batch: the requests per decode rank the decode wave starts with; they finish one by one,
+            so decode steps run at every batch size from it down to 1
+        decode_prompt_tokens: the prompt length of each decode-wave request
+    """
+
+    list_prefill_lengths: list[int]
+    decode_batch: int
+    decode_prompt_tokens: int = 1024
+
+
+@dataclass
+class WarmupReport:
+    """What the warm-up did, as /health and /info report it.
+
+    Attributes:
+        state: off, pending, running, done or failed
+        list_prefill_lengths: the prompt lengths prefilled on every prompt rank
+        decode_batch: the requests per decode rank of the decode wave
+        seconds: how long the warm-up took, None until it ends
+        detail: why it failed, empty otherwise
+    """
+
+    state: str
+    list_prefill_lengths: list[int]
+    decode_batch: int
+    seconds: float | None = None
+    detail: str = ""
+
+    def to_dict(self) -> dict:
+        """The report as JSON-ready fields."""
+        return {
+            "state": self.state,
+            "prefill_lengths": self.list_prefill_lengths,
+            "decode_batch": self.decode_batch,
+            "seconds": self.seconds,
+            "detail": self.detail,
+        }
 
 
 class DeepInferBackend(InferenceBackend):
@@ -47,6 +95,12 @@ class DeepInferBackend(InferenceBackend):
     SET_FAILED_REASONS = {"FINISHED_IGNORED", "FINISHED_SO_FAILED", "FINISHED_VE_FAILED", "FINISHED_PREEMPTED"}
     PD_MASTER_PORT_PROMPT = 29610
     PD_MASTER_PORT_COMPLETION = 29710
+    WARMUP_PREFILL_MAX_TOKENS = 16
+    WARMUP_DECODE_MIN_TOKENS = 8
+    WARMUP_DECODE_STRIDE_TOKENS = 4
+    WARMUP_TOKEN_ID_LOW = 1000
+    WARMUP_TOKEN_ID_HIGH = 100000
+    WARMUP_SEED = 1201
 
     def __init__(
         self,
@@ -54,9 +108,17 @@ class DeepInferBackend(InferenceBackend):
         eos_token_id: int,
         list_thinking_end_ids: list[int],
         is_pd: bool = False,
+        warmup: WarmupConfig | None = None,
     ) -> None:
         self._config = config
         self._is_pd = is_pd
+        self._warmup = warmup
+        self._warmup_report = WarmupReport(
+            state="off" if warmup is None else "pending",
+            list_prefill_lengths=[] if warmup is None else self._warmup_lengths(warmup, config),
+            decode_batch=0 if warmup is None else warmup.decode_batch,
+        )
+        self._ranks_ready = threading.Event()
         if is_pd:
             self._list_rank_configs = [
                 replace(config, pd_role=EngineRank.ROLE_PROMPT, device_offset=0, master_port=self.PD_MASTER_PORT_PROMPT),
@@ -79,6 +141,16 @@ class DeepInferBackend(InferenceBackend):
         self._failure: str | None = None
         self._lock = threading.Lock()
         self._reader = threading.Thread(target=self._read_outbox, daemon=True)
+        self._warmer = threading.Thread(target=self._warm_up, daemon=True, name="warmup")
+
+    @staticmethod
+    def _warmup_lengths(warmup: WarmupConfig, config: RankConfig) -> list[int]:
+        """The configured prefill lengths that fit the context with the warm-up's output."""
+        return [
+            length
+            for length in sorted(warmup.list_prefill_lengths)
+            if length + DeepInferBackend.WARMUP_PREFILL_MAX_TOKENS <= config.max_model_len
+        ]
 
     def start(self) -> None:
         """Spawn the rank processes and the reader of their events."""
@@ -92,10 +164,20 @@ class DeepInferBackend(InferenceBackend):
                 process.start()
                 self._list_processes.append(process)
         self._reader.start()
+        if self._warmup is not None:
+            self._warmer.start()
 
-    def is_ready(self) -> bool:
+    def _engine_is_up(self) -> bool:
         """Whether every rank has built its engine and none has failed."""
         return self._failure is None and len(self._set_ready_ranks) == self._num_ranks
+
+    def is_ready(self) -> bool:
+        """Whether the engine is up and its warm-up, when configured, has ended."""
+        return self._engine_is_up() and self._warmup_report.state in ("off", "done", "failed")
+
+    def warmup_report(self) -> dict | None:
+        """The warm-up's state and what it ran."""
+        return self._warmup_report.to_dict()
 
     def failure(self) -> str | None:
         """The first rank failure, or None while every rank is healthy."""
@@ -124,7 +206,24 @@ class DeepInferBackend(InferenceBackend):
             raise BackendError(self._failure or "the engine is starting")
         if request.list_images:
             raise BackendError("images are not served by this backend yet")
-        map_sampling = self._sampling_arguments(request)
+        stream = self._run(
+            request=request,
+            map_sampling=self._sampling_arguments(request),
+            use_prefix_cache=True,
+        )
+        try:
+            async for chunk in stream:
+                yield chunk
+        finally:
+            await stream.aclose()
+
+    async def _run(
+        self,
+        request: GenerationRequest,
+        map_sampling: dict,
+        use_prefix_cache: bool,
+    ) -> AsyncIterator[InferenceChunk]:
+        """Dispatch one request to its ranks and stream its chunks; the request is aborted if the stream closes early."""
         loop = asyncio.get_running_loop()
         events: asyncio.Queue[TokenEvent] = asyncio.Queue()
         prompt_rank = None
@@ -154,6 +253,7 @@ class DeepInferBackend(InferenceBackend):
                     list_token_ids=request.list_token_ids,
                     map_sampling=map_sampling,
                     decode_rank=None if prompt_rank is None else dp_rank,
+                    use_prefix_cache=use_prefix_cache,
                 )
             )
             event = await events.get()
@@ -214,6 +314,87 @@ class DeepInferBackend(InferenceBackend):
                     }
                 )
             )
+
+    def _warm_up(self) -> None:
+        """Run the warm-up once every rank is up; the backend reports ready when it ends, failed or not."""
+        self._ranks_ready.wait()
+        if self._failure is not None:
+            self._warmup_report.state = "failed"
+            self._warmup_report.detail = "a rank failed before the warm-up"
+            return
+        self._warmup_report.state = "running"
+        start_time = time.monotonic()
+        logger = logging.getLogger(self.LOGGER_NAME)
+        logger.info(json.dumps({"warmup": "start", **self._warmup_report.to_dict()}))
+        try:
+            asyncio.run(self._warm_up_phases())
+        except BackendError as error:
+            self._warmup_report.detail = str(error)
+            self._warmup_report.state = "failed"
+        else:
+            self._warmup_report.state = "done"
+        finally:
+            self._warmup_report.seconds = round(time.monotonic() - start_time, 1)
+            logger.info(json.dumps({"warmup": "end", **self._warmup_report.to_dict()}))
+
+    async def _warm_up_phases(self) -> None:
+        """Prefill every bucket length on every prompt rank, then decode one staggered wave of decode_batch requests per rank."""
+        rng = random.Random(self.WARMUP_SEED)
+        num_ranks = self._config.dp_size
+        for length in self._warmup_report.list_prefill_lengths:
+            phase_start = time.monotonic()
+            await asyncio.gather(
+                *(self._drain_warmup(rng, length, self.WARMUP_PREFILL_MAX_TOKENS) for _ in range(num_ranks)),
+            )
+            logging.getLogger(self.LOGGER_NAME).info(
+                json.dumps({"warmup": "prefill", "length": length, "seconds": round(time.monotonic() - phase_start, 2)})
+            )
+        phase_start = time.monotonic()
+        await asyncio.gather(
+            *(
+                self._drain_warmup(
+                    rng,
+                    self._warmup.decode_prompt_tokens,
+                    self.WARMUP_DECODE_MIN_TOKENS + self.WARMUP_DECODE_STRIDE_TOKENS * (index // num_ranks),
+                )
+                for index in range(num_ranks * self._warmup.decode_batch)
+            ),
+        )
+        logging.getLogger(self.LOGGER_NAME).info(
+            json.dumps({"warmup": "decode", "batch": self._warmup.decode_batch, "seconds": round(time.monotonic() - phase_start, 2)})
+        )
+
+    async def _drain_warmup(
+        self,
+        rng: random.Random,
+        prompt_tokens: int,
+        max_tokens: int,
+    ) -> None:
+        """Run one warm-up request of random tokens to its full length, outside the prefix cache."""
+        request = GenerationRequest(
+            request_id=f"warmup-{uuid.uuid4().hex}",
+            list_token_ids=[rng.randrange(self.WARMUP_TOKEN_ID_LOW, self.WARMUP_TOKEN_ID_HIGH) for _ in range(prompt_tokens)],
+            list_images=[],
+            prompt_tokens=prompt_tokens,
+            max_tokens=max_tokens,
+            starts_in_reasoning=False,
+            inference_options=None,
+        )
+        stream = self._run(
+            request=request,
+            map_sampling={
+                "temperature": self.TEMPERATURE_DEFAULT,
+                "top_p": self.TOP_P_DEFAULT,
+                "max_tokens": max_tokens,
+                "ignore_eos": True,
+            },
+            use_prefix_cache=False,
+        )
+        try:
+            async for _chunk in stream:
+                pass
+        finally:
+            await stream.aclose()
 
     async def flush_cache(self) -> int:
         """Drop every cached prefix; the store is shared by all ranks, so rank 0 does it.
@@ -278,6 +459,8 @@ class DeepInferBackend(InferenceBackend):
                     self._set_ready_ranks.add((message.pd_role, message.dp_rank))
                 else:
                     self._failure = f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}"
+                if self._failure is not None or len(self._set_ready_ranks) == self._num_ranks:
+                    self._ranks_ready.set()
                 continue
             for event in message:
                 with self._lock:

@@ -8,11 +8,13 @@ import uvicorn
 from deepseek_recipe import Tokenizer
 from deepinfer_server.backend import MockBackend
 from deepinfer_server.deepinfer_backend import DeepInferBackend
+from deepinfer_server.deepinfer_backend import WarmupConfig
 from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
 
 CONTEXT_LIMIT_DEFAULT = 1048576
+WARMUP_PREFILL_LENGTHS_DEFAULT = "4096,16384,32768,65536,100000,160000"
 HEARTBEAT_SECONDS_DEFAULT = 15.0
 # deepseek-recipe's bundled V4.1 tokenizer: the checkpoint's own file spells the image token differently
 TOKENIZER_DEFAULT = Path(__file__).resolve().parents[2] / "static" / "tokenizers" / "v41" / "tokenizer.json"
@@ -66,6 +68,13 @@ def main() -> None:
     parser.add_argument("--max-num-seqs", type=int, default=64, help="running requests per rank")
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384, help="tokens per prefill step")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
+    parser.add_argument(
+        "--warmup-prefill-lengths",
+        default=WARMUP_PREFILL_LENGTHS_DEFAULT,
+        help="prompt lengths the deepinfer backend prefills on every prompt rank before /health reports ok",
+    )
+    parser.add_argument("--warmup-decode-batch", type=int, help="requests per decode rank of the warm-up's decode wave; --max-num-seqs by default")
+    parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
     args = parser.parse_args()
 
@@ -114,6 +123,12 @@ def main() -> None:
             eos_token_id=json.loads((args.model_path / "config.json").read_text())["eos_token_id"],
             list_thinking_end_ids=tokenizer.encode("</think>"),
             is_pd=args.pd,
+            warmup=None
+            if args.skip_warmup
+            else WarmupConfig(
+                list_prefill_lengths=[int(length) for length in args.warmup_prefill_lengths.split(",") if length],
+                decode_batch=args.warmup_decode_batch or args.max_num_seqs,
+            ),
         )
         backend.start()
     else:

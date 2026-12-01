@@ -46,12 +46,14 @@ class AddCommand:
         list_token_ids: the encoded prompt
         map_sampling: keyword arguments of DeepInfer's SamplingParams
         decode_rank: on a prompt rank, the completion rank that decodes the request
+        use_prefix_cache: False keeps the request out of the prefix cache, as warm-up requests are
     """
 
     request_id: str
     list_token_ids: list[int]
     map_sampling: dict
     decode_rank: int | None = None
+    use_prefix_cache: bool = True
 
 
 @dataclass(frozen=True)
@@ -254,13 +256,18 @@ class EngineRank:
                     except RuntimeError as error:
                         self._outbox.put(FlushEvent(num_removed=-1, detail=str(error)))
                 elif isinstance(command, AddCommand):
+                    map_extra = {}
+                    if is_prompt and command.decode_rank is not None:
+                        map_extra["pd_decode_rank"] = command.decode_rank
+                    if not command.use_prefix_cache:
+                        map_extra["prefix_cache"] = False
                     seq = engine.add_request(
                         user_id="0",
                         request_id=command.request_id,
                         sampling_params=SamplingParams(**command.map_sampling),
                         prompt_token_ids=np.asarray(command.list_token_ids, dtype=np.int32),
                         multi_modal_data=dict(image_bytes=[], image_sizes=[]) if has_multimodal else None,
-                        extra={"pd_decode_rank": command.decode_rank} if is_prompt and command.decode_rank is not None else None,
+                        extra=map_extra or None,
                     )
                     set_live.add(command.request_id)
                     list_prefill_events.append(
