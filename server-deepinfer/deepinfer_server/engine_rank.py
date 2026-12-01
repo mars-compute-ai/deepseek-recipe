@@ -18,6 +18,10 @@ class RankConfig:
         max_num_seqs: the running requests one rank holds
         max_num_batched_tokens: the tokens one prefill step computes
         gpu_memory_utilization: the share of device memory the engine may take
+        pd_role: off for one instance doing both phases, prompt or completion for one side of P/D
+        device_offset: the first GPU of this instance
+        master_port: the rendezvous port of this instance's ranks, None for DeepInfer's default
+        pd_transport: the Mooncake transport P/D moves KV with: nvlink_intra, rdma or tcp
     """
 
     deepinfer_root: str
@@ -27,6 +31,10 @@ class RankConfig:
     max_num_seqs: int
     max_num_batched_tokens: int
     gpu_memory_utilization: float
+    pd_role: str = "off"
+    device_offset: int = 0
+    master_port: int | None = None
+    pd_transport: str = "nvlink_intra"
 
 
 @dataclass(frozen=True)
@@ -37,11 +45,13 @@ class AddCommand:
         request_id: the service's request id
         list_token_ids: the encoded prompt
         map_sampling: keyword arguments of DeepInfer's SamplingParams
+        decode_rank: on a prompt rank, the completion rank that decodes the request
     """
 
     request_id: str
     list_token_ids: list[int]
     map_sampling: dict
+    decode_rank: int | None = None
 
 
 @dataclass(frozen=True)
@@ -82,11 +92,13 @@ class RankStatus:
         dp_rank: the rank
         state: ready, or failed
         detail: the traceback of a failure
+        pd_role: the rank's instance: off, prompt or completion
     """
 
     dp_rank: int
     state: str
     detail: str
+    pd_role: str = "off"
 
 
 class EngineRank:
@@ -94,7 +106,15 @@ class EngineRank:
 
     Every rank steps on every iteration, a placeholder step when it holds no request,
     so the expert-parallel collectives of the other ranks always find a partner.
+
+    Under P/D a prompt rank reports only requests that end at their first token; the others
+    move to a completion rank, which reports the first token when it admits the request and
+    every token after it.
     """
+
+    ROLE_OFF = "off"
+    ROLE_PROMPT = "prompt"
+    ROLE_COMPLETION = "completion"
 
     STATE_READY = "ready"
     STATE_FAILED = "failed"
@@ -136,12 +156,28 @@ class EngineRank:
         try:
             rank._run()
         except BaseException:
-            outbox.put(RankStatus(dp_rank=dp_rank, state=EngineRank.STATE_FAILED, detail=traceback.format_exc()))
+            outbox.put(
+                RankStatus(
+                    dp_rank=dp_rank,
+                    state=EngineRank.STATE_FAILED,
+                    detail=traceback.format_exc(),
+                    pd_role=config.pd_role,
+                )
+            )
             raise
 
     def _run(self) -> None:
         """Build the engine, report ready, then step forever."""
         sys.path.insert(0, os.path.join(self._config.deepinfer_root, "examples"))
+        role = self._config.pd_role
+        os.environ["DEVICE_OFFSET"] = str(self._config.device_offset)
+        if self._config.master_port is not None:
+            os.environ["MASTER_PORT"] = str(self._config.master_port)
+        if role != self.ROLE_OFF:
+            os.environ["DEEPINFER_PD_ROLE"] = role
+            os.environ["DEEPINFER_PD_TRANSPORT"] = self._config.pd_transport
+        if role == self.ROLE_PROMPT:
+            os.environ["DEEPINFER_ZERO_OVERHEAD_SCHEDULING"] = "0"
         from _config import create_llm
         from _config import setup_common_env
 
@@ -167,7 +203,16 @@ class EngineRank:
 
         engine = llm.llm_engine
         has_multimodal = engine.multi_modal_processor is not None
-        self._outbox.put(RankStatus(dp_rank=self._dp_rank, state=self.STATE_READY, detail=""))
+        self._outbox.put(
+            RankStatus(
+                dp_rank=self._dp_rank,
+                state=self.STATE_READY,
+                detail="",
+                pd_role=role,
+            )
+        )
+        is_prompt = role == self.ROLE_PROMPT
+        is_completion = role == self.ROLE_COMPLETION
         set_live = set()
         while True:
             for command in self._drain_inbox():
@@ -178,17 +223,38 @@ class EngineRank:
                         sampling_params=SamplingParams(**command.map_sampling),
                         prompt_token_ids=np.asarray(command.list_token_ids, dtype=np.int32),
                         multi_modal_data=dict(image_bytes=[], image_sizes=[]) if has_multimodal else None,
+                        extra={"pd_decode_rank": command.decode_rank} if is_prompt and command.decode_rank is not None else None,
                     )
                     set_live.add(command.request_id)
+                elif is_completion:
+                    engine.abort_request(command.request_id)
+                    set_live.discard(command.request_id)
                 elif command.request_id in set_live:
                     engine.abort_request(command.request_id)
                     set_live.discard(command.request_id)
             list_events = []
-            for pointer in engine.step():
+            list_pointers = engine.step()
+            if is_completion:
+                for admitted in engine.take_admitted():
+                    set_live.add(admitted.request_id)
+                    list_events.extend(
+                        TokenEvent(
+                            request_id=admitted.request_id,
+                            token_id=token_id,
+                            is_finished=False,
+                            finish_reason="",
+                            prompt_len=admitted.prompt_len,
+                        )
+                        for token_id in admitted.output_token_ids
+                    )
+            for pointer in list_pointers:
                 request_id = RequestOutput.get_request_id(pointer)
                 if request_id not in set_live:
                     continue
                 is_finished = RequestOutput.get_finished(pointer)
+                if is_prompt and not is_finished:
+                    set_live.discard(request_id)
+                    continue
                 list_events.append(
                     TokenEvent(
                         request_id=request_id,

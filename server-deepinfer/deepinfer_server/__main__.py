@@ -58,7 +58,9 @@ def main() -> None:
     parser.add_argument("--backend", choices=["mock", "deepinfer"], default="mock")
     parser.add_argument("--deepinfer-root", type=Path, help="the DeepInfer checkout")
     parser.add_argument("--model-path", type=Path, help="the checkpoint directory")
-    parser.add_argument("--dp-size", type=int, default=8, help="data-parallel ranks, equal to the EP size")
+    parser.add_argument("--dp-size", type=int, default=8, help="data-parallel ranks, equal to the EP size; per instance with --pd")
+    parser.add_argument("--pd", action="store_true", help="prefill on GPUs [0, dp) and decode on [dp, 2dp), KV over Mooncake")
+    parser.add_argument("--pd-transport", choices=["nvlink_intra", "rdma", "tcp"], default="nvlink_intra")
     parser.add_argument("--max-model-len", type=int, default=524288)
     parser.add_argument("--max-num-seqs", type=int, default=64, help="running requests per rank")
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384, help="tokens per prefill step")
@@ -104,9 +106,11 @@ def main() -> None:
                 max_num_seqs=args.max_num_seqs,
                 max_num_batched_tokens=args.max_num_batched_tokens,
                 gpu_memory_utilization=args.gpu_memory_utilization,
+                pd_transport=args.pd_transport,
             ),
             eos_token_id=json.loads((args.model_path / "config.json").read_text())["eos_token_id"],
             list_thinking_end_ids=tokenizer.encode("</think>"),
+            is_pd=args.pd,
         )
         backend.start()
     else:
