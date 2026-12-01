@@ -22,16 +22,24 @@ class ServiceInfo:
 
     @staticmethod
     def git_commit(checkout: Path | None) -> str | None:
-        """The commit a checkout is at, or None without one."""
+        """The commit a checkout is at, suffixed -dirty when it has uncommitted changes, or None without one."""
         if checkout is None:
             return None
-        result = subprocess.run(
+        head = subprocess.run(
             ["git", "-C", str(checkout), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
             check=False,
-        )
-        return result.stdout.strip() or None
+        ).stdout.strip()
+        if not head:
+            return None
+        status = subprocess.run(
+            ["git", "-C", str(checkout), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        return f"{head}-dirty" if status else head
 
 
 def main() -> None:
@@ -80,7 +88,6 @@ def main() -> None:
         deployment=args.deployment,
         map_info={
             "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
-            "model_path": str(args.model_path) if args.model_path else None,
             "deepinfer_commit": ServiceInfo.git_commit(args.deepinfer_root),
             "recipe_commit": ServiceInfo.git_commit(Path(__file__).resolve().parents[2]),
             "context_limit": args.context_limit,
