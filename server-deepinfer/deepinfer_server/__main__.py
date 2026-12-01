@@ -43,7 +43,7 @@ def main() -> None:
     parser.add_argument("--model-alias", action="append", default=["deepseek-flash", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash-1017"])
     parser.add_argument("--api-key-file", type=Path, help="a file holding the bearer key; omitted, any request is accepted")
     parser.add_argument("--tokenizer", type=Path, default=TOKENIZER_DEFAULT)
-    parser.add_argument("--context-limit", type=int, default=CONTEXT_LIMIT_DEFAULT)
+    parser.add_argument("--context-limit", type=int, help="the tokens a request may reach; the engine's --max-model-len with the deepinfer backend, else 1M")
     parser.add_argument("--heartbeat-seconds", type=float, default=HEARTBEAT_SECONDS_DEFAULT)
     parser.add_argument("--deployment", default="dev", help="the image tag or build named in the access log")
     parser.add_argument("--access-log", type=Path, required=True, help="JSON lines, one per request")
@@ -67,6 +67,8 @@ def main() -> None:
     engine_logger.addHandler(logging.FileHandler(args.access_log.with_suffix(".engine.jsonl")))
     engine_logger.propagate = False
 
+    if args.context_limit is None:
+        args.context_limit = args.max_model_len if args.backend == "deepinfer" else CONTEXT_LIMIT_DEFAULT
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     api_key = args.api_key_file.read_text().strip() if args.api_key_file else None
     config = ServiceConfig(
@@ -97,6 +99,7 @@ def main() -> None:
                 gpu_memory_utilization=args.gpu_memory_utilization,
             ),
             eos_token_id=json.loads((args.model_path / "config.json").read_text())["eos_token_id"],
+            list_thinking_end_ids=tokenizer.encode("</think>"),
         )
         backend.start()
     else:

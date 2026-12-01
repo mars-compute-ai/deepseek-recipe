@@ -33,15 +33,19 @@ class DeepInferBackend(InferenceBackend):
     TEMPERATURE_DEFAULT = 1.0
     TOP_P_DEFAULT = 1.0
     SET_LENGTH_REASONS = {"length", "FINISHED_LENGTH_CAPPED"}
+    MAP_SCHEMA_TYPES = {"json": "json", "regex": "regex"}
+    SCHEMA_ANY_JSON = "{}"
     SET_FAILED_REASONS = {"FINISHED_IGNORED", "FINISHED_SO_FAILED", "FINISHED_VE_FAILED", "FINISHED_PREEMPTED"}
 
     def __init__(
         self,
         config: RankConfig,
         eos_token_id: int,
+        list_thinking_end_ids: list[int],
     ) -> None:
         self._config = config
         self._eos_token_id = eos_token_id
+        self._list_thinking_end_ids = list_thinking_end_ids
         self._context = multiprocessing.get_context("spawn")
         self._outbox = self._context.Queue()
         self._list_inboxes = [self._context.Queue() for _ in range(config.dp_size)]
@@ -166,6 +170,15 @@ class DeepInferBackend(InferenceBackend):
         }
         if options.seed is not None:
             map_sampling["seq_seed"] = options.seed
+        constraint = options.output_constraint
+        if constraint is not None and constraint.kind in self.MAP_SCHEMA_TYPES:
+            map_so_args = {
+                "schema_type": self.MAP_SCHEMA_TYPES[constraint.kind],
+                "schema": constraint.schema or self.SCHEMA_ANY_JSON,
+            }
+            if request.starts_in_reasoning:
+                map_so_args["trigger_token_ids"] = self._list_thinking_end_ids
+            map_sampling["so_args"] = map_so_args
         return map_sampling
 
     def _read_outbox(self) -> None:
