@@ -254,6 +254,7 @@ class DeepInferBackend(InferenceBackend):
                     map_sampling=map_sampling,
                     decode_rank=None if prompt_rank is None else dp_rank,
                     use_prefix_cache=use_prefix_cache,
+                    use_decode_writeback=request.is_answer_kept,
                 )
             )
             event = await events.get()

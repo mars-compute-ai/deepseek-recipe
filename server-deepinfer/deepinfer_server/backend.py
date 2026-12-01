@@ -21,6 +21,9 @@ class GenerationRequest:
         max_tokens: the output budget resolved against the context limit
         starts_in_reasoning: whether the prompt leaves the model inside a thinking block
         inference_options: the sampling and constraint settings of the request
+        is_answer_kept: whether the next turn's prompt renders this answer as the model wrote it
+            (outside thinking mode, or with tools, where earlier reasoning stays); only then is
+            the answer worth writing back to the prefix cache
     """
 
     request_id: str
@@ -30,6 +33,7 @@ class GenerationRequest:
     max_tokens: int
     starts_in_reasoning: bool
     inference_options: InferenceOptions
+    is_answer_kept: bool = True
 
 
 class InferenceBackend:

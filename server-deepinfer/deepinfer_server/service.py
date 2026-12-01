@@ -330,6 +330,8 @@ class Service:
         prompt_tokens = len(list_token_ids) + image_token_adjustment
         max_tokens = converted.resolve_max_tokens(prompt_tokens, self._config.context_limit)
         thinking_stage = converted.parsing_options.thinking_initial_stage
+        conversation = converted.conversation
+        has_tool_prompt = bool(conversation.tools) and conversation.tool_choice != "none"
         return PreparedRequest(
             protocol=protocol,
             model=model,
@@ -342,6 +344,7 @@ class Service:
                 max_tokens=max_tokens,
                 starts_in_reasoning=thinking_stage is not None and thinking_stage.starts_in_reasoning(),
                 inference_options=converted.inference_options,
+                is_answer_kept=not conversation.thinking_mode or has_tool_prompt,
             ),
         )
 

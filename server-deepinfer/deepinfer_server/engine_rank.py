@@ -47,6 +47,7 @@ class AddCommand:
         map_sampling: keyword arguments of DeepInfer's SamplingParams
         decode_rank: on a prompt rank, the completion rank that decodes the request
         use_prefix_cache: False keeps the request out of the prefix cache, as warm-up requests are
+        use_decode_writeback: False when no next prompt repeats the answer, so it is not written back
     """
 
     request_id: str
@@ -54,6 +55,7 @@ class AddCommand:
     map_sampling: dict
     decode_rank: int | None = None
     use_prefix_cache: bool = True
+    use_decode_writeback: bool = True
 
 
 @dataclass(frozen=True)
@@ -261,6 +263,8 @@ class EngineRank:
                         map_extra["pd_decode_rank"] = command.decode_rank
                     if not command.use_prefix_cache:
                         map_extra["prefix_cache"] = False
+                    if not command.use_decode_writeback:
+                        map_extra["decode_writeback"] = False
                     seq = engine.add_request(
                         user_id="0",
                         request_id=command.request_id,
