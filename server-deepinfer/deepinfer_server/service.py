@@ -46,6 +46,7 @@ class ServiceConfig:
         context_limit: the tokens the model's context holds
         heartbeat_seconds: the idle time after which a stream sends a keep-alive
         deployment: the image tag or build the access log names
+        map_info: what GET /info reports: model, commits, image tag, limits
     """
 
     served_model_name: str
@@ -54,6 +55,7 @@ class ServiceConfig:
     context_limit: int
     heartbeat_seconds: float
     deployment: str
+    map_info: dict
 
 
 @dataclass(frozen=True)
@@ -178,6 +180,7 @@ class Service:
             )
         app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         app.add_api_route("/health", self._health, methods=["GET"])
+        app.add_api_route("/info", self._info, methods=["GET"])
         return app
 
     async def _list_models(self, request: Request) -> Response:
@@ -196,6 +199,17 @@ class Service:
                         "owned_by": "deepseek",
                     },
                 ],
+            },
+        )
+
+    async def _info(self, _request: Request) -> Response:
+        """Report the deployment: model, served name, commits, image tag and limits."""
+        return JSONResponse(
+            {
+                "served_model_name": self._config.served_model_name,
+                "deployment": self._config.deployment,
+                "backend": self._backend.describe(),
+                **self._config.map_info,
             },
         )
 

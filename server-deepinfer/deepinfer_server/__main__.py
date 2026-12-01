@@ -1,5 +1,6 @@
 import argparse
 import json
+import subprocess
 import logging
 from pathlib import Path
 import uvicorn
@@ -14,6 +15,23 @@ CONTEXT_LIMIT_DEFAULT = 1048576
 HEARTBEAT_SECONDS_DEFAULT = 15.0
 # deepseek-recipe's bundled V4.1 tokenizer: the checkpoint's own file spells the image token differently
 TOKENIZER_DEFAULT = Path(__file__).resolve().parents[2] / "static" / "tokenizers" / "v41" / "tokenizer.json"
+
+
+class ServiceInfo:
+    """Facts about the deployment that GET /info reports."""
+
+    @staticmethod
+    def git_commit(checkout: Path | None) -> str | None:
+        """The commit a checkout is at, or None without one."""
+        if checkout is None:
+            return None
+        result = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return result.stdout.strip() or None
 
 
 def main() -> None:
@@ -58,6 +76,14 @@ def main() -> None:
         context_limit=args.context_limit,
         heartbeat_seconds=args.heartbeat_seconds,
         deployment=args.deployment,
+        map_info={
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            "model_path": str(args.model_path) if args.model_path else None,
+            "deepinfer_commit": ServiceInfo.git_commit(args.deepinfer_root),
+            "recipe_commit": ServiceInfo.git_commit(Path(__file__).resolve().parents[2]),
+            "context_limit": args.context_limit,
+            "max_running_requests": args.max_num_seqs * args.dp_size if args.backend == "deepinfer" else None,
+        },
     )
     if args.backend == "deepinfer":
         backend = DeepInferBackend(
