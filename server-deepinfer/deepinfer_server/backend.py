@@ -1,0 +1,115 @@
+import asyncio
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from deepseek_recipe import ImageInfo
+from deepseek_recipe import InferenceChunk
+from deepseek_recipe import InferenceFinishReason
+from deepseek_recipe import InferenceOptions
+from deepseek_recipe import PromptUsage
+from deepseek_recipe import Tokenizer
+
+
+@dataclass(frozen=True)
+class GenerationRequest:
+    """One encoded request handed to an inference backend.
+
+    Attributes:
+        request_id: the id the service logs and returns in `x-request-id`
+        list_token_ids: the prompt as the model reads it
+        list_images: the preprocessed images the prompt's placeholders refer to
+        prompt_tokens: the prompt length counted for usage, image tokens included
+        max_tokens: the output budget resolved against the context limit
+        starts_in_reasoning: whether the prompt leaves the model inside a thinking block
+        inference_options: the sampling and constraint settings of the request
+    """
+
+    request_id: str
+    list_token_ids: list[int]
+    list_images: list[ImageInfo]
+    prompt_tokens: int
+    max_tokens: int
+    starts_in_reasoning: bool
+    inference_options: InferenceOptions
+
+
+class InferenceBackend:
+    """An engine that turns encoded requests into streams of inference chunks.
+
+    The stream opens with a `ready` chunk carrying the prompt usage, then token
+    chunks, and ends with a `finish` chunk. Closing the stream early aborts the
+    request and releases its cache.
+    """
+
+    def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
+        """Stream the inference chunks of one request.
+
+        Args:
+            request: the encoded request
+
+        Returns:
+            an asynchronous iterator of inference chunks
+        """
+        raise NotImplementedError
+
+    def is_ready(self) -> bool:
+        """Whether the backend accepts requests."""
+        raise NotImplementedError
+
+    def describe(self) -> str:
+        """The backend and its version, written into every access log line."""
+        raise NotImplementedError
+
+
+class MockBackend(InferenceBackend):
+    """A backend that answers every request with a fixed text, for integration tests.
+
+    Prompt usage is the real encoded length, so token accounting and protocol
+    framing can be checked before an engine is attached; a delay before every
+    token exercises keep-alives, timeouts and disconnects.
+    """
+
+    MOCK_ANSWER = "Hello world!"
+
+    def __init__(
+        self,
+        tokenizer: Tokenizer,
+        token_interval_seconds: float,
+    ) -> None:
+        self._token_interval_seconds = token_interval_seconds
+        self._list_answer_ids = tokenizer.encode(self.MOCK_ANSWER)
+        self._list_thinking_end_ids = tokenizer.encode("</think>")
+
+    def is_ready(self) -> bool:
+        """The mock is always ready."""
+        return True
+
+    def describe(self) -> str:
+        """Name the mock backend."""
+        return "mock"
+
+    async def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
+        """Stream the fixed answer within the request's output budget.
+
+        Args:
+            request: the encoded request
+
+        Returns:
+            an asynchronous iterator of inference chunks
+        """
+        yield InferenceChunk.ready(
+            prompt_usage=PromptUsage(
+                prompt_tokens=request.prompt_tokens,
+                prompt_cache_hit_tokens=0,
+            ),
+        )
+        list_output_ids = list(self._list_answer_ids)
+        if request.starts_in_reasoning:
+            list_output_ids = self._list_thinking_end_ids + list_output_ids
+        list_sent_ids = list_output_ids[: request.max_tokens]
+        for token_id in list_sent_ids:
+            await asyncio.sleep(self._token_interval_seconds)
+            yield InferenceChunk.tokens([token_id])
+        is_truncated = len(list_sent_ids) < len(list_output_ids)
+        yield InferenceChunk.finish(
+            finish_reason=InferenceFinishReason.Length if is_truncated else InferenceFinishReason.Stop,
+        )
