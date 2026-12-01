@@ -55,6 +55,10 @@ class InferenceBackend:
         """Whether the backend accepts requests."""
         raise NotImplementedError
 
+    def failure(self) -> str | None:
+        """Why the backend cannot serve any more, or None while it is healthy."""
+        return None
+
     def describe(self) -> str:
         """The backend and its version, written into every access log line."""
         raise NotImplementedError

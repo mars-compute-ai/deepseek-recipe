@@ -1,9 +1,12 @@
 import argparse
+import json
 import logging
 from pathlib import Path
 import uvicorn
 from deepseek_recipe import Tokenizer
 from deepinfer_server.backend import MockBackend
+from deepinfer_server.deepinfer_backend import DeepInferBackend
+from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
 
@@ -18,15 +21,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Chat Completions, Responses and Messages over DeepInfer")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8100)
-    parser.add_argument("--served-model-name", default="deepseek-v4.1-flash-1017")
-    parser.add_argument("--model-alias", action="append", default=["deepseek-flash", "DeepSeek-V4.1-Flash"])
+    parser.add_argument("--served-model-name", default="deepseek-v4.1-flash-1017-di")
+    parser.add_argument("--model-alias", action="append", default=["deepseek-flash", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash-1017"])
     parser.add_argument("--api-key-file", type=Path, help="a file holding the bearer key; omitted, any request is accepted")
     parser.add_argument("--tokenizer", type=Path, default=TOKENIZER_DEFAULT)
     parser.add_argument("--context-limit", type=int, default=CONTEXT_LIMIT_DEFAULT)
     parser.add_argument("--heartbeat-seconds", type=float, default=HEARTBEAT_SECONDS_DEFAULT)
     parser.add_argument("--deployment", default="dev", help="the image tag or build named in the access log")
     parser.add_argument("--access-log", type=Path, required=True, help="JSON lines, one per request")
-    parser.add_argument("--backend", choices=["mock"], default="mock")
+    parser.add_argument("--backend", choices=["mock", "deepinfer"], default="mock")
+    parser.add_argument("--deepinfer-root", type=Path, help="the DeepInfer checkout")
+    parser.add_argument("--model-path", type=Path, help="the checkpoint directory")
+    parser.add_argument("--dp-size", type=int, default=8, help="data-parallel ranks, equal to the EP size")
+    parser.add_argument("--max-model-len", type=int, default=524288)
+    parser.add_argument("--max-num-seqs", type=int, default=64, help="running requests per rank")
+    parser.add_argument("--max-num-batched-tokens", type=int, default=16384, help="tokens per prefill step")
+    parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
     args = parser.parse_args()
 
@@ -34,6 +44,10 @@ def main() -> None:
     access_logger.setLevel(logging.INFO)
     access_logger.addHandler(logging.FileHandler(args.access_log))
     access_logger.propagate = False
+    engine_logger = logging.getLogger(DeepInferBackend.LOGGER_NAME)
+    engine_logger.setLevel(logging.INFO)
+    engine_logger.addHandler(logging.FileHandler(args.access_log.with_suffix(".engine.jsonl")))
+    engine_logger.propagate = False
 
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     api_key = args.api_key_file.read_text().strip() if args.api_key_file else None
@@ -45,12 +59,28 @@ def main() -> None:
         heartbeat_seconds=args.heartbeat_seconds,
         deployment=args.deployment,
     )
-    service = Service(
-        config=config,
-        backend=MockBackend(
+    if args.backend == "deepinfer":
+        backend = DeepInferBackend(
+            RankConfig(
+                deepinfer_root=str(args.deepinfer_root),
+                model_path=str(args.model_path),
+                dp_size=args.dp_size,
+                max_model_len=args.max_model_len,
+                max_num_seqs=args.max_num_seqs,
+                max_num_batched_tokens=args.max_num_batched_tokens,
+                gpu_memory_utilization=args.gpu_memory_utilization,
+            ),
+            eos_token_id=json.loads((args.model_path / "config.json").read_text())["eos_token_id"],
+        )
+        backend.start()
+    else:
+        backend = MockBackend(
             tokenizer=tokenizer,
             token_interval_seconds=args.mock_token_interval,
-        ),
+        )
+    service = Service(
+        config=config,
+        backend=backend,
         tokenizer=tokenizer,
     )
     uvicorn.run(

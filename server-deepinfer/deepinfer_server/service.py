@@ -144,6 +144,7 @@ class Service:
     SET_SERVER_IMAGE_ERRORS = {"Client", "TokenBudget"}
     KEEPALIVE_OPENAI = ": ping\n\n"
     KEEPALIVE_ANTHROPIC = 'event: ping\ndata: {"type": "ping"}\n\n'
+    KEEPALIVE_JSON = "\n"
     LOGGER_NAME = "deepinfer_server.access"
 
     def __init__(
@@ -200,6 +201,9 @@ class Service:
 
     async def _health(self, _request: Request) -> Response:
         """Answer 200 once the backend accepts requests."""
+        failure = self._backend.failure()
+        if failure is not None:
+            return JSONResponse({"status": "failed", "detail": failure}, status_code=self.STATUS_INTERNAL)
         if not self._backend.is_ready():
             return JSONResponse({"status": "starting"}, status_code=self.STATUS_UNAVAILABLE)
         return JSONResponse({"status": "ok", "backend": self._backend.describe()})
@@ -239,25 +243,25 @@ class Service:
             prepared = await run_in_threadpool(self._prepare, protocol, body, request_id)
         except ConversionError as error:
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error.body))
-            return self._with_request_id(
-                Response(content=error.body, status_code=error.status_code, media_type="application/json"),
-                request_id,
-            )
+            return self._with_request_id(self._conversion_error_response(protocol, error), request_id)
         except ServiceError as error:
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error))
             return self._with_request_id(self._error_response(protocol, error), request_id)
+        map_log["prepare_seconds"] = round(time.monotonic() - start_time, 4)
         map_log["prompt_tokens"] = prepared.generation.prompt_tokens
         map_log["stream"] = prepared.conversation_request.stream
+        if not self._backend.is_ready():
+            error = ServiceError("the model is starting", self.STATUS_UNAVAILABLE, "overloaded_error")
+            self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error))
+            return self._with_request_id(self._error_response(protocol, error), request_id)
         if prepared.conversation_request.stream:
-            body_iter = self._stream_body(prepared, map_log, start_time)
-            return self._with_request_id(
-                StreamingResponse(body_iter, media_type="text/event-stream"),
-                request_id,
-            )
-        list_parts = [part async for part in self._protocol_body(prepared)]
-        content = "".join(list_parts)
-        self._finish_log(map_log, start_time, 200, "completed", self._extract_usage(content))
-        return self._with_request_id(Response(content, media_type="application/json"), request_id)
+            keepalive = self.KEEPALIVE_ANTHROPIC if protocol.is_anthropic else self.KEEPALIVE_OPENAI
+            media_type = "text/event-stream"
+        else:
+            keepalive = self.KEEPALIVE_JSON
+            media_type = "application/json"
+        body_iter = self._relay_body(prepared, map_log, start_time, keepalive)
+        return self._with_request_id(StreamingResponse(body_iter, media_type=media_type), request_id)
 
     def _prepare(
         self,
@@ -345,16 +349,20 @@ class Service:
                 await inference.aclose()
             processor.close()
 
-    async def _stream_body(
+    async def _relay_body(
         self,
         prepared: PreparedRequest,
         map_log: dict,
         start_time: float,
+        keepalive: str,
     ) -> AsyncIterator[str]:
-        """Relay the protocol's frames, with keep-alives while the backend is silent."""
+        """Relay the protocol's SSE frames or JSON body, with keep-alives while the backend is silent.
+
+        The response headers leave at once; a non-streaming body is preceded by
+        newlines, which JSON parsers skip, so idle proxies keep the connection.
+        """
         queue: asyncio.Queue[str | None] = asyncio.Queue()
         source = self._protocol_body(prepared)
-        keepalive = self.KEEPALIVE_ANTHROPIC if prepared.protocol.is_anthropic else self.KEEPALIVE_OPENAI
         pump = asyncio.create_task(self._pump(source, queue))
         usage = None
         state = "disconnected"
@@ -409,6 +417,25 @@ class Service:
         return self._error_response(
             protocol,
             ServiceError("invalid api key", self.STATUS_UNAUTHORIZED, "authentication_error"),
+        )
+
+    def _conversion_error_response(
+        self,
+        protocol: Protocol,
+        error: ConversionError,
+    ) -> Response:
+        """Answer a recipe conversion error, in Anthropic's envelope on the Messages protocol."""
+        if not protocol.is_anthropic:
+            return Response(content=error.body, status_code=error.status_code, media_type="application/json")
+        try:
+            map_error = json.loads(error.body).get("error") or {}
+        except (json.JSONDecodeError, AttributeError):
+            map_error = {}
+        if "message" not in map_error:
+            map_error = {"message": str(error.body), "type": "invalid_request_error"}
+        return self._error_response(
+            protocol,
+            ServiceError(map_error["message"], error.status_code, map_error.get("type") or "invalid_request_error"),
         )
 
     @staticmethod
