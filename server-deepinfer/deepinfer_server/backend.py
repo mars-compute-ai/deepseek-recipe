@@ -63,6 +63,14 @@ class InferenceBackend:
         """The backend and its version, written into every access log line."""
         raise NotImplementedError
 
+    async def flush_cache(self) -> int:
+        """Drop every cached prefix.
+
+        Returns:
+            the cache objects removed; 0 for a backend without a prefix cache
+        """
+        return 0
+
 
 class MockBackend(InferenceBackend):
     """A backend that answers every request with a fixed text, for integration tests.

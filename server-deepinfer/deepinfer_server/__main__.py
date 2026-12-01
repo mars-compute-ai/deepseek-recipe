@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import subprocess
 import logging
 from pathlib import Path
@@ -94,6 +95,8 @@ def main() -> None:
             "recipe_commit": ServiceInfo.git_commit(Path(__file__).resolve().parents[2]),
             "context_limit": args.context_limit,
             "max_running_requests": args.max_num_seqs * args.dp_size if args.backend == "deepinfer" else None,
+            "layout": (f"{args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
+            "prefix_cache": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1",
         },
     )
     if args.backend == "deepinfer":

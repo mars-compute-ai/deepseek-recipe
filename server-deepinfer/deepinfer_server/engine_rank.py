@@ -66,6 +66,37 @@ class AbortCommand:
 
 
 @dataclass(frozen=True)
+class FlushCommand:
+    """A request to drop every cached prefix; the store is shared, so one rank does it for all."""
+
+
+@dataclass(frozen=True)
+class PrefillEvent:
+    """A request was queued for prefill; the prompt tokens its prefix-cache hit covers.
+
+    Attributes:
+        request_id: the service's request id
+        cached_tokens: the prompt tokens loaded from the prefix cache, 0 on a miss
+    """
+
+    request_id: str
+    cached_tokens: int
+
+
+@dataclass(frozen=True)
+class FlushEvent:
+    """The outcome of a FlushCommand.
+
+    Attributes:
+        num_removed: the cache objects removed, or -1 on failure
+        detail: the failure, empty on success
+    """
+
+    num_removed: int
+    detail: str
+
+
+@dataclass(frozen=True)
 class TokenEvent:
     """One generated token, or the end of a request.
 
@@ -215,9 +246,15 @@ class EngineRank:
         is_completion = role == self.ROLE_COMPLETION
         set_live = set()
         while True:
+            list_prefill_events = []
             for command in self._drain_inbox():
-                if isinstance(command, AddCommand):
-                    engine.add_request(
+                if isinstance(command, FlushCommand):
+                    try:
+                        self._outbox.put(FlushEvent(num_removed=engine.clear_prefix_cache(), detail=""))
+                    except RuntimeError as error:
+                        self._outbox.put(FlushEvent(num_removed=-1, detail=str(error)))
+                elif isinstance(command, AddCommand):
+                    seq = engine.add_request(
                         user_id="0",
                         request_id=command.request_id,
                         sampling_params=SamplingParams(**command.map_sampling),
@@ -226,12 +263,20 @@ class EngineRank:
                         extra={"pd_decode_rank": command.decode_rank} if is_prompt and command.decode_rank is not None else None,
                     )
                     set_live.add(command.request_id)
+                    list_prefill_events.append(
+                        PrefillEvent(
+                            request_id=command.request_id,
+                            cached_tokens=0 if seq is None else seq.cached_hit_tokens,
+                        )
+                    )
                 elif is_completion:
                     engine.abort_request(command.request_id)
                     set_live.discard(command.request_id)
                 elif command.request_id in set_live:
                     engine.abort_request(command.request_id)
                     set_live.discard(command.request_id)
+            if list_prefill_events:
+                self._outbox.put(list_prefill_events)
             list_events = []
             list_pointers = engine.step()
             if is_completion:

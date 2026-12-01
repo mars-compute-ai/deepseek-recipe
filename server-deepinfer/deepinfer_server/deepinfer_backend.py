@@ -14,12 +14,15 @@ from deepinfer_server.backend import InferenceBackend
 from deepinfer_server.engine_rank import AbortCommand
 from deepinfer_server.engine_rank import AddCommand
 from deepinfer_server.engine_rank import EngineRank
+from deepinfer_server.engine_rank import FlushCommand
+from deepinfer_server.engine_rank import FlushEvent
+from deepinfer_server.engine_rank import PrefillEvent
 from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.engine_rank import RankStatus
 from deepinfer_server.engine_rank import TokenEvent
 
 
-class BackendError(Exception):
+class BackendError(RuntimeError):
     """The engine failed or rejected a request."""
 
 
@@ -63,6 +66,7 @@ class DeepInferBackend(InferenceBackend):
             self._list_rank_configs = [config]
         self._num_ranks = config.dp_size * len(self._list_rank_configs)
         self._list_prefill_load = [0] * config.dp_size
+        self._list_flush_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future]] = []
         self._eos_token_id = eos_token_id
         self._list_thinking_end_ids = list_thinking_end_ids
         self._context = multiprocessing.get_context("spawn")
@@ -121,8 +125,6 @@ class DeepInferBackend(InferenceBackend):
         if request.list_images:
             raise BackendError("images are not served by this backend yet")
         map_sampling = self._sampling_arguments(request)
-        if self._is_pd and "so_args" in map_sampling:
-            raise BackendError("structured output is not served by the P/D layout yet")
         loop = asyncio.get_running_loop()
         events: asyncio.Queue[TokenEvent] = asyncio.Queue()
         prompt_rank = None
@@ -144,6 +146,7 @@ class DeepInferBackend(InferenceBackend):
         first_token_seconds = None
         num_tokens = 0
         finish_reason = "aborted"
+        cached_tokens = 0
         try:
             self._list_inboxes[dp_rank if prompt_rank is None else prompt_rank].put(
                 AddCommand(
@@ -153,14 +156,19 @@ class DeepInferBackend(InferenceBackend):
                     decode_rank=None if prompt_rank is None else dp_rank,
                 )
             )
+            event = await events.get()
+            if isinstance(event, PrefillEvent):
+                cached_tokens = event.cached_tokens
             yield InferenceChunk.ready(
                 prompt_usage=PromptUsage(
                     prompt_tokens=request.prompt_tokens,
-                    prompt_cache_hit_tokens=0,
+                    prompt_cache_hit_tokens=cached_tokens,
                 ),
             )
             while True:
-                event = await events.get()
+                if isinstance(event, PrefillEvent):
+                    event = await events.get()
+                    continue
                 if is_prefilling:
                     is_prefilling = False
                     with self._lock:
@@ -174,6 +182,7 @@ class DeepInferBackend(InferenceBackend):
                 if event.is_finished:
                     is_finished = True
                     break
+                event = await events.get()
             finish_reason = event.finish_reason
             if event.finish_reason in self.SET_FAILED_REASONS:
                 raise BackendError(f"the engine ended the request: {event.finish_reason}")
@@ -197,6 +206,7 @@ class DeepInferBackend(InferenceBackend):
                         "dp_rank": dp_rank,
                         "prompt_rank": prompt_rank,
                         "prompt_tokens": request.prompt_tokens,
+                        "cached_tokens": cached_tokens,
                         "first_token_seconds": first_token_seconds,
                         "seconds": round(time.monotonic() - dispatch_time, 4),
                         "events": num_tokens,
@@ -204,6 +214,32 @@ class DeepInferBackend(InferenceBackend):
                     }
                 )
             )
+
+    async def flush_cache(self) -> int:
+        """Drop every cached prefix; the store is shared by all ranks, so rank 0 does it.
+
+        Returns:
+            the cache objects removed
+
+        Raises:
+            BackendError: the engine is not ready, or the store refused
+        """
+        if not self.is_ready():
+            raise BackendError(self._failure or "the engine is starting")
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future = loop.create_future()
+        with self._lock:
+            self._list_flush_waiters.append((loop, future))
+        self._list_inboxes[0].put(FlushCommand())
+        event = await future
+        if event.num_removed < 0:
+            raise BackendError(f"prefix cache flush failed: {event.detail}")
+        return event.num_removed
+
+    def layout(self) -> str:
+        """The deployment layout /info reports: 4P+4D, or EP8DP8."""
+        size = self._config.dp_size
+        return f"{size}P+{size}D" if self._is_pd else f"EP{size}DP{size}"
 
     def _sampling_arguments(self, request: GenerationRequest) -> dict:
         """Translate the request's inference options into DeepInfer's SamplingParams."""
@@ -230,6 +266,13 @@ class DeepInferBackend(InferenceBackend):
         """Fan the ranks' events out to the requests waiting for them."""
         while True:
             message = self._outbox.get()
+            if isinstance(message, FlushEvent):
+                with self._lock:
+                    list_waiters = self._list_flush_waiters
+                    self._list_flush_waiters = []
+                for loop, future in list_waiters:
+                    loop.call_soon_threadsafe(future.set_result, message)
+                continue
             if isinstance(message, RankStatus):
                 if message.state == EngineRank.STATE_READY:
                     self._set_ready_ranks.add((message.pd_role, message.dp_rank))

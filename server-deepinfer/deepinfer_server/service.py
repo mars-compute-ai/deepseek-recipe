@@ -181,6 +181,7 @@ class Service:
         app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         app.add_api_route("/health", self._health, methods=["GET"])
         app.add_api_route("/info", self._info, methods=["GET"])
+        app.add_api_route("/flush_cache", self._flush_cache, methods=["POST"])
         return app
 
     async def _list_models(self, request: Request) -> Response:
@@ -212,6 +213,20 @@ class Service:
                 **self._config.map_info,
             },
         )
+
+    async def _flush_cache(self, request: Request) -> Response:
+        """Drop every cached prefix, so the next requests run cold."""
+        failure = self._check_auth(request, self.LIST_PROTOCOLS[0])
+        if failure is not None:
+            return failure
+        try:
+            num_removed = await self._backend.flush_cache()
+        except RuntimeError as error:
+            return self._error_response(
+                self.LIST_PROTOCOLS[0],
+                ServiceError(str(error), self.STATUS_INTERNAL, "api_error"),
+            )
+        return JSONResponse({"status": "ok", "removed": num_removed})
 
     async def _health(self, _request: Request) -> Response:
         """Answer 200 once the backend accepts requests."""
