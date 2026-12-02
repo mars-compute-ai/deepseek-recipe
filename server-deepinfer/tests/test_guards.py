@@ -440,12 +440,43 @@ MESSAGES_MISSING_REASONING = [
 
 
 def test_reasoning_content_reject_option() -> None:
+    # The default is DeepSeek's API's: 400 (the buyer's self-test case 7.26, 2 December 2026)
     body = {"model": MODEL, "messages": MESSAGES_MISSING_REASONING, "tools": TOOLS}
     response = make_client(mock_backend()).post(MAP_PATHS["chat_completions"], json=body)
-    assert response.status_code == 200, "the default fills the missing reasoning_content: " + response.text
-    response = make_client(mock_backend(), reasoning_content_behavior="reject").post(MAP_PATHS["chat_completions"], json=body)
     assert response.status_code == 400, response.text
     assert "reasoning_content" in error_of("chat_completions", response)["message"]
+    response = make_client(mock_backend(), reasoning_content_behavior="fill_empty").post(MAP_PATHS["chat_completions"], json=body)
+    assert response.status_code == 200, "fill_empty fills the missing reasoning_content: " + response.text
+
+
+def test_reasoning_content_is_filled_on_responses_and_messages() -> None:
+    # DeepSeek has no Responses API, and its clients may pass reasoning back only as encrypted_content
+    client = make_client(mock_backend())
+    responses_body = {
+        "model": MODEL,
+        "tools": [{"type": "function", "name": "get_time", "parameters": {"type": "object", "properties": {}}}],
+        "input": [
+            {"role": "user", "content": "What time is it?"},
+            {"type": "reasoning", "summary": [], "encrypted_content": "resp_abc-0"},
+            {"type": "function_call", "call_id": "call_00_abcdefgh", "name": "get_time", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_00_abcdefgh", "output": "12:00"},
+        ],
+    }
+    response = client.post(MAP_PATHS["responses"], json=responses_body)
+    assert response.status_code == 200, response.text
+    messages_body = {
+        "model": MODEL,
+        "max_tokens": 64,
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "tools": [{"name": "get_time", "input_schema": {"type": "object", "properties": {}}}],
+        "messages": [
+            {"role": "user", "content": "What time is it?"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_time", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "12:00"}]},
+        ],
+    }
+    response = client.post(MAP_PATHS["messages"], json=messages_body)
+    assert response.status_code == 200, response.text
 
 
 def test_reasoning_content_unknown_option_is_refused_at_start() -> None:
@@ -529,7 +560,87 @@ def test_start_logs_and_reports_the_context_limit(tmp_path: Path) -> None:
     assert "524288" in notice[0] and "1048576" in notice[0], notice[0]
     assert info["context_limit"] == 524288
     assert info["model_context_window"] == 1048576
-    assert info["reasoning_content_behavior"] == "fill_empty"
+    assert info["reasoning_content_behavior"] == "reject"
     engine_log = (tmp_path / "access.engine.jsonl").read_text().splitlines()
     map_start = next(json.loads(line) for line in engine_log if '"start"' in line)
     assert map_start["start"]["context_limit"] == 524288
+
+
+# 7. What DeepSeek's chat answers carry and its Messages API answers (the buyer's self-test, 2 December 2026)
+
+
+def test_chat_answers_name_the_serving_setup_in_system_fingerprint() -> None:
+    client = make_client(mock_backend())
+    whole = client.post(MAP_PATHS["chat_completions"], json=text_body("chat_completions")).json()
+    fingerprint = whole["system_fingerprint"]
+    assert isinstance(fingerprint, str) and fingerprint.startswith("fp_") and len(fingerprint) == 19, fingerprint
+    assert client.post(MAP_PATHS["chat_completions"], json=text_body("chat_completions")).json()["system_fingerprint"] == fingerprint
+    streamed = client.post(MAP_PATHS["chat_completions"], json=text_body("chat_completions", stream=True)).text
+    list_chunks = [json.loads(line[6:]) for line in streamed.splitlines() if line.startswith("data: {")]
+    assert list_chunks and all(chunk["system_fingerprint"] == fingerprint for chunk in list_chunks)
+    # another deployment is another setup; a configured fingerprint is said as it is
+    service = Service(
+        config=ServiceConfig(
+            served_model_name=MODEL,
+            list_model_aliases=[],
+            api_key=None,
+            context_limit=CONTEXT_LIMIT,
+            heartbeat_seconds=15.0,
+            deployment="another",
+            map_info={},
+        ),
+        backend=mock_backend(),
+        tokenizer=TOKENIZER,
+    )
+    elsewhere = TestClient(service.build_app()).post(MAP_PATHS["chat_completions"], json=text_body("chat_completions")).json()
+    assert elsewhere["system_fingerprint"] != fingerprint
+    named = make_client(mock_backend(), system_fingerprint="fp_given").post(MAP_PATHS["chat_completions"], json=text_body("chat_completions"))
+    assert named.json()["system_fingerprint"] == "fp_given"
+
+
+def test_messages_count_tokens_counts_as_the_answer_reports() -> None:
+    client = make_client(mock_backend())
+    body = text_body("messages")
+    answered = client.post(MAP_PATHS["messages"], json=body).json()
+    counted = client.post("/v1/messages/count_tokens", json={"model": MODEL, "messages": body["messages"]})
+    assert counted.status_code == 200, counted.text
+    assert counted.json() == {"input_tokens": answered["usage"]["input_tokens"]}
+    assert counted.headers["x-request-id"]
+
+
+def test_messages_count_tokens_refuses_what_messages_refuses(
+    stand_in_deepinfer: DeepInferBackend,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response = make_client(mock_backend()).post("/v1/messages/count_tokens", json={"model": MODEL, "messages": []})
+    assert response.status_code == 400, response.text
+    assert error_of("messages", response)["message"]
+    # a picture, where the engine serves none, before anything is fetched
+    SpyResolver.num_resolves = 0
+    monkeypatch.setattr(service_module, "ImageResolver", SpyResolver)
+    body = image_body("messages", DATA_URL)
+    del body["max_tokens"]
+    response = make_client(stand_in_deepinfer).post("/v1/messages/count_tokens", json=body)
+    assert response.status_code == 400, response.text
+    assert "image" in error_of("messages", response)["message"]
+    assert SpyResolver.num_resolves == 0
+
+
+def test_messages_count_tokens_needs_the_key() -> None:
+    service = Service(
+        config=ServiceConfig(
+            served_model_name=MODEL,
+            list_model_aliases=[],
+            api_key="secret",
+            context_limit=CONTEXT_LIMIT,
+            heartbeat_seconds=15.0,
+            deployment="test",
+            map_info={},
+        ),
+        backend=mock_backend(),
+        tokenizer=TOKENIZER,
+    )
+    client = TestClient(service.build_app())
+    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
+    assert client.post("/v1/messages/count_tokens", json=body).status_code == 401
+    assert client.post("/v1/messages/count_tokens", json=body, headers={"x-api-key": "secret"}).status_code == 200
