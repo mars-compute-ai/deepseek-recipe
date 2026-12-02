@@ -49,9 +49,10 @@ class ServiceConfig:
         heartbeat_seconds: the idle time after which a stream sends a keep-alive
         deployment: the image tag or build the access log names
         map_info: what GET /info reports: model, commits, image tag, limits
-        reasoning_content_behavior: fill_empty fills a thinking-mode assistant turn's missing
-            reasoning_content; reject (the default) answers 400 where DeepSeek's API requires it
-            passed back (after the last user message, with tool calls or tools)
+        reasoning_content_behavior: on Chat Completions, fill_empty fills a thinking-mode assistant
+            turn's missing reasoning_content; reject (the default) answers 400 where DeepSeek's API
+            requires it passed back (after the last user message, with tool calls or tools).
+            Responses and Messages always fill
         system_fingerprint: what every chat answer says in `system_fingerprint`; by default
             derived from the deployment, its commits and layout (`Service.fingerprint_of`)
     """
@@ -290,13 +291,25 @@ class Service:
                 f"reasoning_content_behavior must be one of {sorted(self.MAP_REASONING_CONTENT_BEHAVIORS)}, "
                 f"not {config.reasoning_content_behavior!r}"
             )
+        # The behaviour applies to Chat Completions, DeepSeek's own API, which answers 400. The
+        # Responses API is not DeepSeek's, and its clients may pass reasoning back only as
+        # encrypted_content, which the conversion does not read; the Messages API keeps the fill
+        # too. Both always fill.
         self._options = ConversionOptions().with_reasoning_content_behavior(reasoning_content_behavior)
+        self._options_filled = ConversionOptions().with_reasoning_content_behavior(ReasoningContentBehavior.FillEmpty)
         for model_id in [config.served_model_name, *config.list_model_aliases]:
             self._options = self._options.with_model_alias(model_id, ModelVersion.DeepseekV41Flash)
+            self._options_filled = self._options_filled.with_model_alias(model_id, ModelVersion.DeepseekV41Flash)
         # DeepSeek's chat answers name the serving setup as a string; null was all this service said
         self._system_fingerprint = config.system_fingerprint or self.fingerprint_of(
+            config.served_model_name,
             config.deployment,
-            *(str(config.map_info.get(key)) for key in ("deepinfer_commit", "recipe_commit", "layout")),
+            backend.describe(),
+            *(
+                f"{key}={config.map_info[key]}"
+                for key in ("deepinfer_commit", "recipe_commit", "layout")
+                if config.map_info.get(key) is not None
+            ),
         )
         # clients supply image URLs, so the fetcher connects only to public addresses
         self._image_fetcher = ReqwestImageFetcher().with_destination_filter(DestinationFilter.allows)
@@ -490,7 +503,9 @@ class Service:
         except ValueError as error:
             raise ServiceError(str(error), self.STATUS_BAD_REQUEST, "invalid_request_error") from error
         model = protocol_request.model
-        converted = protocol_request.convert(self._options)
+        converted = protocol_request.convert(
+            self._options if protocol.name == "chat_completions" else self._options_filled
+        )
         options = converted.inference_options
         if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
             param = "logprobs" if options.top_logprobs is None else "top_logprobs"

@@ -449,6 +449,36 @@ def test_reasoning_content_reject_option() -> None:
     assert response.status_code == 200, "fill_empty fills the missing reasoning_content: " + response.text
 
 
+def test_reasoning_content_is_filled_on_responses_and_messages() -> None:
+    # DeepSeek has no Responses API, and its clients may pass reasoning back only as encrypted_content
+    client = make_client(mock_backend())
+    responses_body = {
+        "model": MODEL,
+        "tools": [{"type": "function", "name": "get_time", "parameters": {"type": "object", "properties": {}}}],
+        "input": [
+            {"role": "user", "content": "What time is it?"},
+            {"type": "reasoning", "summary": [], "encrypted_content": "resp_abc-0"},
+            {"type": "function_call", "call_id": "call_00_abcdefgh", "name": "get_time", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_00_abcdefgh", "output": "12:00"},
+        ],
+    }
+    response = client.post(MAP_PATHS["responses"], json=responses_body)
+    assert response.status_code == 200, response.text
+    messages_body = {
+        "model": MODEL,
+        "max_tokens": 64,
+        "thinking": {"type": "enabled", "budget_tokens": 1024},
+        "tools": [{"name": "get_time", "input_schema": {"type": "object", "properties": {}}}],
+        "messages": [
+            {"role": "user", "content": "What time is it?"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_time", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "12:00"}]},
+        ],
+    }
+    response = client.post(MAP_PATHS["messages"], json=messages_body)
+    assert response.status_code == 200, response.text
+
+
 def test_reasoning_content_unknown_option_is_refused_at_start() -> None:
     with pytest.raises(ValueError):
         make_client(mock_backend(), reasoning_content_behavior="ignore")

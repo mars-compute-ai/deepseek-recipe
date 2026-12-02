@@ -104,9 +104,9 @@ def main() -> None:
         choices=list(Service.MAP_REASONING_CONTENT_BEHAVIORS),
         default="reject",
         help=(
-            "a thinking-mode assistant turn without reasoning_content: reject (the default) answers 400 where "
-            "DeepSeek's API does (after the last user message, with tool calls or tools); fill_empty fills it "
-            "with an empty string"
+            "on Chat Completions, a thinking-mode assistant turn without reasoning_content: reject (the default) "
+            "answers 400 where DeepSeek's API does (after the last user message, with tool calls or tools); "
+            "fill_empty fills it with an empty string. Responses and Messages always fill"
         ),
     )
     args = parser.parse_args()
