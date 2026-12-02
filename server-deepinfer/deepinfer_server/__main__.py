@@ -61,8 +61,9 @@ def main() -> None:
     parser.add_argument("--backend", choices=["mock", "deepinfer"], default="mock")
     parser.add_argument("--deepinfer-root", type=Path, help="the DeepInfer checkout")
     parser.add_argument("--model-path", type=Path, help="the checkpoint directory")
-    parser.add_argument("--dp-size", type=int, default=8, help="data-parallel ranks, equal to the EP size; per instance with --pd")
-    parser.add_argument("--pd", action="store_true", help="prefill on GPUs [0, dp) and decode on [dp, 2dp), KV over Mooncake")
+    parser.add_argument("--dp-size", type=int, default=8, help="data-parallel ranks, equal to the EP size; the completion instance's with --pd")
+    parser.add_argument("--prompt-dp-size", type=int, help="the prompt instance's ranks with --pd (default: --dp-size), e.g. 3 for 3P+5D")
+    parser.add_argument("--pd", action="store_true", help="prefill on GPUs [0, prompt) and decode on the next dp, KV over Mooncake")
     parser.add_argument("--pd-transport", choices=["nvlink_intra", "rdma", "tcp"], default="nvlink_intra")
     parser.add_argument("--max-model-len", type=int, default=524288)
     parser.add_argument("--max-num-seqs", type=int, default=64, help="running requests per rank")
@@ -104,7 +105,7 @@ def main() -> None:
             "recipe_commit": ServiceInfo.git_commit(Path(__file__).resolve().parents[2]),
             "context_limit": args.context_limit,
             "max_running_requests": args.max_num_seqs * args.dp_size if args.backend == "deepinfer" else None,
-            "layout": (f"{args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
+            "layout": (f"{args.prompt_dp_size or args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
             "prefix_cache": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1",
             "decode_writeback": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1" and os.environ.get("DEEPINFER_MOONCAKE_DECODE_WRITEBACK") == "1",
         },
@@ -124,6 +125,7 @@ def main() -> None:
             eos_token_id=json.loads((args.model_path / "config.json").read_text())["eos_token_id"],
             list_thinking_end_ids=tokenizer.encode("</think>"),
             is_pd=args.pd,
+            prompt_dp_size=args.prompt_dp_size,
             warmup=None
             if args.skip_warmup
             else WarmupConfig(

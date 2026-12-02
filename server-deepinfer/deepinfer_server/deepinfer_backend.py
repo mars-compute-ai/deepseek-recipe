@@ -4,6 +4,7 @@ import logging
 import random
 import time
 import multiprocessing
+import os
 import threading
 import uuid
 from collections.abc import AsyncIterator
@@ -80,8 +81,8 @@ class DeepInferBackend(InferenceBackend):
     Each request goes to the rank holding the fewest requests; its tokens come back
     through one shared queue that a reader thread fans out to the waiting requests.
 
-    With is_pd, two EP groups of config.dp_size ranks share the node: prompt ranks on the
-    first GPUs, completion ranks on the next. A request is prefilled on the prompt rank with
+    With is_pd, two EP groups share the node: prompt_dp_size prompt ranks on the first GPUs,
+    config.dp_size completion ranks on the next. A request is prefilled on the prompt rank with
     the fewest prefills in flight and decoded on the completion rank holding the fewest
     requests; Mooncake moves its KV between them. An abort goes to both.
     """
@@ -109,9 +110,12 @@ class DeepInferBackend(InferenceBackend):
         list_thinking_end_ids: list[int],
         is_pd: bool = False,
         warmup: WarmupConfig | None = None,
+        prompt_dp_size: int | None = None,
     ) -> None:
         self._config = config
         self._is_pd = is_pd
+        # the prompt instance's ranks under P/D, equal to the completion instance's unless set
+        self._prompt_dp_size = prompt_dp_size or config.dp_size
         self._warmup = warmup
         self._warmup_report = WarmupReport(
             state="off" if warmup is None else "pending",
@@ -121,13 +125,26 @@ class DeepInferBackend(InferenceBackend):
         self._ranks_ready = threading.Event()
         if is_pd:
             self._list_rank_configs = [
-                replace(config, pd_role=EngineRank.ROLE_PROMPT, device_offset=0, master_port=self.PD_MASTER_PORT_PROMPT),
-                replace(config, pd_role=EngineRank.ROLE_COMPLETION, device_offset=config.dp_size, master_port=self.PD_MASTER_PORT_COMPLETION),
+                replace(
+                    config,
+                    dp_size=self._prompt_dp_size,
+                    pd_role=EngineRank.ROLE_PROMPT,
+                    device_offset=0,
+                    master_port=self.PD_MASTER_PORT_PROMPT,
+                ),
+                replace(
+                    config,
+                    pd_role=EngineRank.ROLE_COMPLETION,
+                    device_offset=self._prompt_dp_size,
+                    master_port=self.PD_MASTER_PORT_COMPLETION,
+                ),
             ]
         else:
             self._list_rank_configs = [config]
-        self._num_ranks = config.dp_size * len(self._list_rank_configs)
-        self._list_prefill_load = [0] * config.dp_size
+        self._num_ranks = sum(rank_config.dp_size for rank_config in self._list_rank_configs)
+        # a completion rank's inbox follows the prompt ranks' under P/D
+        self._completion_inbox_offset = self._prompt_dp_size if is_pd else 0
+        self._list_prefill_load = [0] * self._prompt_dp_size
         self._list_flush_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future]] = []
         self._eos_token_id = eos_token_id
         self._list_thinking_end_ids = list_thinking_end_ids
@@ -154,15 +171,20 @@ class DeepInferBackend(InferenceBackend):
 
     def start(self) -> None:
         """Spawn the rank processes and the reader of their events."""
-        for instance, rank_config in enumerate(self._list_rank_configs):
-            for dp_rank in range(self._config.dp_size):
+        if self._is_pd:
+            # prompt ranks pre-open to every completion rank, which may be a different number than their own
+            os.environ["DEEPINFER_PD_NUM_COMPLETION_RANKS"] = str(self._config.dp_size)
+        inbox_offset = 0
+        for rank_config in self._list_rank_configs:
+            for dp_rank in range(rank_config.dp_size):
                 process = self._context.Process(
                     target=EngineRank.main,
-                    args=(rank_config, dp_rank, self._list_inboxes[instance * self._config.dp_size + dp_rank], self._outbox),
+                    args=(rank_config, dp_rank, self._list_inboxes[inbox_offset + dp_rank], self._outbox),
                     daemon=False,
                 )
                 process.start()
                 self._list_processes.append(process)
+            inbox_offset += rank_config.dp_size
         self._reader.start()
         if self._warmup is not None:
             self._warmer.start()
@@ -187,7 +209,8 @@ class DeepInferBackend(InferenceBackend):
         """Name the backend and its layout."""
         size = self._config.dp_size
         if self._is_pd:
-            return f"deepinfer pd prompt ep{size}dp{size} + completion ep{size}dp{size}"
+            prompt_size = self._prompt_dp_size
+            return f"deepinfer pd prompt ep{prompt_size}dp{prompt_size} + completion ep{size}dp{size}"
         return f"deepinfer ep{size}dp{size}"
 
     async def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
@@ -231,11 +254,11 @@ class DeepInferBackend(InferenceBackend):
             dp_rank = min(range(self._config.dp_size), key=lambda rank: self._list_load[rank])
             self._list_load[dp_rank] += 1
             if self._is_pd:
-                prompt_rank = min(range(self._config.dp_size), key=lambda rank: self._list_prefill_load[rank])
+                prompt_rank = min(range(self._prompt_dp_size), key=lambda rank: self._list_prefill_load[rank])
                 self._list_prefill_load[prompt_rank] += 1
             self._map_streams[request.request_id] = (loop, events, dp_rank)
         list_abort_inboxes = (
-            [self._list_inboxes[prompt_rank], self._list_inboxes[self._config.dp_size + dp_rank]]
+            [self._list_inboxes[prompt_rank], self._list_inboxes[self._completion_inbox_offset + dp_rank]]
             if prompt_rank is not None
             else [self._list_inboxes[dp_rank]]
         )
@@ -342,10 +365,11 @@ class DeepInferBackend(InferenceBackend):
         """Prefill every bucket length on every prompt rank, then decode one staggered wave of decode_batch requests per rank."""
         rng = random.Random(self.WARMUP_SEED)
         num_ranks = self._config.dp_size
+        num_prompt_ranks = self._prompt_dp_size if self._is_pd else num_ranks
         for length in self._warmup_report.list_prefill_lengths:
             phase_start = time.monotonic()
             await asyncio.gather(
-                *(self._drain_warmup(rng, length, self.WARMUP_PREFILL_MAX_TOKENS) for _ in range(num_ranks)),
+                *(self._drain_warmup(rng, length, self.WARMUP_PREFILL_MAX_TOKENS) for _ in range(num_prompt_ranks)),
             )
             logging.getLogger(self.LOGGER_NAME).info(
                 json.dumps({"warmup": "prefill", "length": length, "seconds": round(time.monotonic() - phase_start, 2)})
@@ -419,9 +443,9 @@ class DeepInferBackend(InferenceBackend):
         return event.num_removed
 
     def layout(self) -> str:
-        """The deployment layout /info reports: 4P+4D, or EP8DP8."""
+        """The deployment layout /info reports: 4P+4D, 3P+5D, or EP8DP8."""
         size = self._config.dp_size
-        return f"{size}P+{size}D" if self._is_pd else f"EP{size}DP{size}"
+        return f"{self._prompt_dp_size}P+{size}D" if self._is_pd else f"EP{size}DP{size}"
 
     def _sampling_arguments(self, request: GenerationRequest) -> dict:
         """Translate the request's inference options into DeepInfer's SamplingParams."""
