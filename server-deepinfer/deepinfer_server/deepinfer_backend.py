@@ -105,6 +105,9 @@ class DeepInferBackend(InferenceBackend):
     WARMUP_PREFIX_TOKENS = 1024
     WARMUP_PREFIX_TRIES = 50
     WARMUP_PREFIX_RETRY_SECONDS = 0.1
+    IMAGE_TOKEN_ID = 129264
+    WARMUP_IMAGE_SIDES = (448, 1288)
+    """Square warm-up images: a small one and one at the 1024-token cap, so the vision kernels compile both ways."""
 
     def __init__(
         self,
@@ -114,8 +117,12 @@ class DeepInferBackend(InferenceBackend):
         is_pd: bool = False,
         warmup: WarmupConfig | None = None,
         prompt_dp_size: int | None = None,
+        is_serving_images: bool = False,
     ) -> None:
         self._config = config
+        # images reach the prompt ranks' vision encoder only when the launch asks for it; otherwise the service
+        # refuses image requests with a 400 before any fetch
+        self._is_serving_images = is_serving_images
         self._is_pd = is_pd
         # the prompt instance's ranks under P/D, equal to the completion instance's unless set
         self._prompt_dp_size = prompt_dp_size or config.dp_size
@@ -217,8 +224,8 @@ class DeepInferBackend(InferenceBackend):
         return f"deepinfer ep{size}dp{size}"
 
     def serves_images(self) -> bool:
-        """No: a rank adds every request with empty multi_modal_data, so image bytes never reach the engine."""
-        return False
+        """Whether the launch enabled images: their bytes and sizes then go to the prompt rank's vision encoder."""
+        return self._is_serving_images
 
     def serves_logprobs(self) -> bool:
         """No: SamplingParams is sent no log-probability setting and a rank reads only token ids from RequestOutput."""
@@ -238,9 +245,9 @@ class DeepInferBackend(InferenceBackend):
         """
         if not self.is_ready():
             raise BackendError(self._failure or "the engine is starting")
-        if request.list_images:
+        if request.list_images and not self._is_serving_images:
             # the service refuses image requests before this, as serves_images() says
-            raise BackendError("images are not served by this backend yet")
+            raise BackendError("images are not served by this deployment")
         stream = self._run(
             request=request,
             map_sampling=self._sampling_arguments(request),
@@ -290,6 +297,8 @@ class DeepInferBackend(InferenceBackend):
                     decode_rank=None if prompt_rank is None else dp_rank,
                     use_prefix_cache=use_prefix_cache,
                     use_decode_writeback=request.is_answer_kept,
+                    list_image_bytes=tuple(image.data for image in request.list_images),
+                    list_image_sizes=tuple((image.width, image.height) for image in request.list_images),
                 )
             )
             event = await events.get()
@@ -401,6 +410,15 @@ class DeepInferBackend(InferenceBackend):
         logging.getLogger(self.LOGGER_NAME).info(
             json.dumps({"warmup": "decode", "batch": self._warmup.decode_batch, "seconds": round(time.monotonic() - phase_start, 2)})
         )
+        if self._is_serving_images:
+            phase_start = time.monotonic()
+            for side in self.WARMUP_IMAGE_SIDES:
+                await asyncio.gather(*(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)))
+            logging.getLogger(self.LOGGER_NAME).info(
+                json.dumps(
+                    {"warmup": "image", "sides": list(self.WARMUP_IMAGE_SIDES), "seconds": round(time.monotonic() - phase_start, 2)}
+                )
+            )
         if os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1":
             phase_start = time.monotonic()
             list_hit_seconds = await asyncio.gather(*(self._warm_up_prefix_cache(rng) for _ in range(num_ranks)))
@@ -436,6 +454,27 @@ class DeepInferBackend(InferenceBackend):
             await asyncio.sleep(self.WARMUP_PREFIX_RETRY_SECONDS)
         raise BackendError(f"a warm-up prefix missed the cache {self.WARMUP_PREFIX_TRIES} times")
 
+    async def _drain_image_warmup(self, rng: random.Random, side: int) -> None:
+        """Run one request with a random image of side x side pixels through the vision encoder, outside the prefix cache."""
+        import io
+
+        import numpy as np
+        from deepseek_recipe import ImageInfo
+        from PIL import Image
+
+        pixels = np.random.default_rng(rng.randrange(1 << 30)).integers(0, 256, size=(side, side, 3), dtype=np.uint8)
+        buffer = io.BytesIO()
+        Image.fromarray(pixels).save(buffer, format="WEBP", quality=90)
+        list_token_ids = [rng.randrange(self.WARMUP_TOKEN_ID_LOW, self.WARMUP_TOKEN_ID_HIGH) for _ in range(32)]
+        list_token_ids[16] = self.IMAGE_TOKEN_ID
+        await self._drain_warmup(
+            rng,
+            len(list_token_ids),
+            self.WARMUP_PREFILL_MAX_TOKENS,
+            list_token_ids,
+            list_images=[ImageInfo(buffer.getvalue(), side, side)],
+        )
+
     async def _drain_warmup(
         self,
         rng: random.Random,
@@ -443,6 +482,7 @@ class DeepInferBackend(InferenceBackend):
         max_tokens: int,
         list_token_ids: list[int] | None = None,
         use_prefix_cache: bool = False,
+        list_images: list | None = None,
     ) -> int:
         """Run one warm-up request to its full length, of random tokens unless given, outside the prefix cache unless asked.
 
@@ -454,7 +494,7 @@ class DeepInferBackend(InferenceBackend):
         request = GenerationRequest(
             request_id=f"warmup-{uuid.uuid4().hex}",
             list_token_ids=list_token_ids,
-            list_images=[],
+            list_images=list_images or [],
             prompt_tokens=prompt_tokens,
             max_tokens=max_tokens,
             starts_in_reasoning=False,

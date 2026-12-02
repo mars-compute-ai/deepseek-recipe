@@ -48,6 +48,8 @@ class AddCommand:
         decode_rank: on a prompt rank, the completion rank that decodes the request
         use_prefix_cache: False keeps the request out of the prefix cache, as warm-up requests are
         use_decode_writeback: False when no next prompt repeats the answer, so it is not written back
+        list_image_bytes: the encoded images the prompt's image placeholders refer to, in order
+        list_image_sizes: (width, height) of each image as encoded, which sets its image tokens
     """
 
     request_id: str
@@ -56,6 +58,8 @@ class AddCommand:
     decode_rank: int | None = None
     use_prefix_cache: bool = True
     use_decode_writeback: bool = True
+    list_image_bytes: tuple[bytes, ...] = ()
+    list_image_sizes: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -278,7 +282,12 @@ class EngineRank:
                         request_id=command.request_id,
                         sampling_params=SamplingParams(**command.map_sampling),
                         prompt_token_ids=np.asarray(command.list_token_ids, dtype=np.int32),
-                        multi_modal_data=dict(image_bytes=[], image_sizes=[]) if has_multimodal else None,
+                        multi_modal_data=dict(
+                            image_bytes=list(command.list_image_bytes),
+                            image_sizes=[tuple(size) for size in command.list_image_sizes],
+                        )
+                        if has_multimodal
+                        else None,
                         extra=map_extra or None,
                     )
                     set_live.add(command.request_id)

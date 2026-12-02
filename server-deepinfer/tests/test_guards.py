@@ -378,6 +378,8 @@ def test_backend_capabilities() -> None:
     assert backend.serves_logprobs() is False
     assert mock_backend().serves_images() is True
     assert mock_backend().serves_logprobs() is False
+    serving = DeepInferBackend(config, eos_token_id=1, list_thinking_end_ids=[2], is_serving_images=True)
+    assert serving.serves_images() is True, "--serve-images sends images to the prompt ranks"
 
 
 # 3. logprobs and top_logprobs are refused, naming the parameter, while the backend returns none
