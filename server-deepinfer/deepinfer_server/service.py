@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import re
 import logging
 import time
 import uuid
@@ -264,6 +265,10 @@ class Service:
         "Client": "The image fetcher is unavailable.",
     }
     IMAGE_ERROR_MESSAGE_DEFAULT = "An image in the request could not be used."
+    MEDIA_NOT_SERVED_MESSAGE = "Video and audio input are not supported by this model; send text and images only."
+    # the content-part types of video and audio in Chat (video_url, input_audio), Responses (input_video, input_audio)
+    # and Messages (video, audio), which the recipe's request types reject as unknown variants
+    RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
     LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
     MAP_REASONING_CONTENT_BEHAVIORS = {
@@ -501,6 +506,9 @@ class Service:
         try:
             protocol_request = protocol.request_type(body)
         except ValueError as error:
+            if self.RE_MEDIA_NOT_SERVED.search(str(error)):
+                # a video or audio content part: the model reads text and images only
+                raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
             raise ServiceError(str(error), self.STATUS_BAD_REQUEST, "invalid_request_error") from error
         model = protocol_request.model
         converted = protocol_request.convert(
