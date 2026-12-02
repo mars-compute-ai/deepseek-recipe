@@ -102,6 +102,9 @@ class DeepInferBackend(InferenceBackend):
     WARMUP_TOKEN_ID_LOW = 1000
     WARMUP_TOKEN_ID_HIGH = 100000
     WARMUP_SEED = 1201
+    WARMUP_PREFIX_TOKENS = 1024
+    WARMUP_PREFIX_TRIES = 50
+    WARMUP_PREFIX_RETRY_SECONDS = 0.1
 
     def __init__(
         self,
@@ -371,7 +374,7 @@ class DeepInferBackend(InferenceBackend):
             logger.info(json.dumps({"warmup": "end", **self._warmup_report.to_dict()}))
 
     async def _warm_up_phases(self) -> None:
-        """Prefill every bucket length on every prompt rank, then decode one staggered wave of decode_batch requests per rank."""
+        """Prefill every bucket length on every prompt rank, decode one staggered wave of decode_batch requests per rank, then save and hit one prefix per rank."""
         rng = random.Random(self.WARMUP_SEED)
         num_ranks = self._config.dp_size
         num_prompt_ranks = self._prompt_dp_size if self._is_pd else num_ranks
@@ -397,17 +400,59 @@ class DeepInferBackend(InferenceBackend):
         logging.getLogger(self.LOGGER_NAME).info(
             json.dumps({"warmup": "decode", "batch": self._warmup.decode_batch, "seconds": round(time.monotonic() - phase_start, 2)})
         )
+        if os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1":
+            phase_start = time.monotonic()
+            list_hit_seconds = await asyncio.gather(*(self._warm_up_prefix_cache(rng) for _ in range(num_ranks)))
+            logging.getLogger(self.LOGGER_NAME).info(
+                json.dumps(
+                    {
+                        "warmup": "prefix_cache",
+                        "hit_seconds": list_hit_seconds,
+                        "seconds": round(time.monotonic() - phase_start, 2),
+                    }
+                )
+            )
+
+    async def _warm_up_prefix_cache(self, rng: random.Random) -> float:
+        """Save one random prefix to the store and send it again until it hits.
+
+        The other warm-up requests stay outside the prefix cache, so without this the first requests a client sends
+        pay the store's first puts (connections, segment pages) and a prompt repeated at once misses its own prefix.
+
+        Returns:
+            the seconds from the first request's end to the first hit
+
+        Raises:
+            BackendError: the prefix never hit
+        """
+        list_token_ids = [rng.randrange(self.WARMUP_TOKEN_ID_LOW, self.WARMUP_TOKEN_ID_HIGH) for _ in range(self.WARMUP_PREFIX_TOKENS)]
+        await self._drain_warmup(rng, self.WARMUP_PREFIX_TOKENS, self.WARMUP_PREFILL_MAX_TOKENS, list_token_ids, use_prefix_cache=True)
+        saved_time = time.monotonic()
+        for _ in range(self.WARMUP_PREFIX_TRIES):
+            cached_tokens = await self._drain_warmup(rng, self.WARMUP_PREFIX_TOKENS, 1, list_token_ids, use_prefix_cache=True)
+            if cached_tokens > 0:
+                return round(time.monotonic() - saved_time, 3)
+            await asyncio.sleep(self.WARMUP_PREFIX_RETRY_SECONDS)
+        raise BackendError(f"a warm-up prefix missed the cache {self.WARMUP_PREFIX_TRIES} times")
 
     async def _drain_warmup(
         self,
         rng: random.Random,
         prompt_tokens: int,
         max_tokens: int,
-    ) -> None:
-        """Run one warm-up request of random tokens to its full length, outside the prefix cache."""
+        list_token_ids: list[int] | None = None,
+        use_prefix_cache: bool = False,
+    ) -> int:
+        """Run one warm-up request to its full length, of random tokens unless given, outside the prefix cache unless asked.
+
+        Returns:
+            the prompt tokens the prefix cache served
+        """
+        if list_token_ids is None:
+            list_token_ids = [rng.randrange(self.WARMUP_TOKEN_ID_LOW, self.WARMUP_TOKEN_ID_HIGH) for _ in range(prompt_tokens)]
         request = GenerationRequest(
             request_id=f"warmup-{uuid.uuid4().hex}",
-            list_token_ids=[rng.randrange(self.WARMUP_TOKEN_ID_LOW, self.WARMUP_TOKEN_ID_HIGH) for _ in range(prompt_tokens)],
+            list_token_ids=list_token_ids,
             list_images=[],
             prompt_tokens=prompt_tokens,
             max_tokens=max_tokens,
@@ -422,13 +467,16 @@ class DeepInferBackend(InferenceBackend):
                 "max_tokens": max_tokens,
                 "ignore_eos": True,
             },
-            use_prefix_cache=False,
+            use_prefix_cache=use_prefix_cache,
         )
+        cached_tokens = 0
         try:
-            async for _chunk in stream:
-                pass
+            async for chunk in stream:
+                if chunk.prompt_usage is not None:
+                    cached_tokens = chunk.prompt_usage.prompt_cache_hit_tokens
         finally:
             await stream.aclose()
+        return cached_tokens
 
     async def flush_cache(self) -> int:
         """Drop every cached prefix; the store is shared by all ranks, so rank 0 does it.
