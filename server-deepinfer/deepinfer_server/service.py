@@ -50,8 +50,10 @@ class ServiceConfig:
         deployment: the image tag or build the access log names
         map_info: what GET /info reports: model, commits, image tag, limits
         reasoning_content_behavior: fill_empty fills a thinking-mode assistant turn's missing
-            reasoning_content; reject answers 400 where DeepSeek's API requires it passed back
-            (after the last user message, with tool calls or tools)
+            reasoning_content; reject (the default) answers 400 where DeepSeek's API requires it
+            passed back (after the last user message, with tool calls or tools)
+        system_fingerprint: what every chat answer says in `system_fingerprint`; by default
+            derived from the deployment, its commits and layout (`Service.fingerprint_of`)
     """
 
     served_model_name: str
@@ -61,7 +63,8 @@ class ServiceConfig:
     heartbeat_seconds: float
     deployment: str
     map_info: dict
-    reasoning_content_behavior: str = "fill_empty"
+    reasoning_content_behavior: str = "reject"
+    system_fingerprint: str | None = None
 
 
 class DestinationFilter:
@@ -290,6 +293,11 @@ class Service:
         self._options = ConversionOptions().with_reasoning_content_behavior(reasoning_content_behavior)
         for model_id in [config.served_model_name, *config.list_model_aliases]:
             self._options = self._options.with_model_alias(model_id, ModelVersion.DeepseekV41Flash)
+        # DeepSeek's chat answers name the serving setup as a string; null was all this service said
+        self._system_fingerprint = config.system_fingerprint or self.fingerprint_of(
+            config.deployment,
+            *(str(config.map_info.get(key)) for key in ("deepinfer_commit", "recipe_commit", "layout")),
+        )
         # clients supply image URLs, so the fetcher connects only to public addresses
         self._image_fetcher = ReqwestImageFetcher().with_destination_filter(DestinationFilter.allows)
         self._logger = logging.getLogger(self.LOGGER_NAME)
@@ -308,11 +316,52 @@ class Service:
                 methods=["POST"],
                 name=protocol.name,
             )
+        app.add_api_route("/v1/messages/count_tokens", self._count_tokens, methods=["POST"])
         app.add_api_route("/v1/models", self._list_models, methods=["GET"])
         app.add_api_route("/health", self._health, methods=["GET"])
         app.add_api_route("/info", self._info, methods=["GET"])
         app.add_api_route("/flush_cache", self._flush_cache, methods=["POST"])
         return app
+
+    @staticmethod
+    def fingerprint_of(*list_parts: str) -> str:
+        """A `system_fingerprint`: fp_ and 16 hex digits of the parts' hash, which change with any part."""
+        return "fp_" + hashlib.sha256("|".join(list_parts).encode()).hexdigest()[:16]
+
+    async def _count_tokens(self, request: Request) -> Response:
+        """Count a Messages request's input tokens as its prompt is encoded: Anthropic's count_tokens.
+
+        The count is the `input_tokens` the same request's answer would report before any cache
+        read. Nothing is generated; what the backend cannot serve is refused as for /v1/messages.
+        """
+        protocol = self.LIST_PROTOCOLS[2]
+        request_id = request.headers.get(self.HEADER_REQUEST_ID) or f"req-{uuid.uuid4().hex}"
+        map_log = {
+            "request_id": request_id,
+            "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "protocol": "messages_count_tokens",
+            "path": "/v1/messages/count_tokens",
+            "deployment": self._config.deployment,
+            "backend": self._backend.describe(),
+        }
+        start_time = time.monotonic()
+        failure = self._check_auth(request, protocol)
+        if failure is not None:
+            self._finish_log(map_log, start_time, failure.status_code, "unauthorized", None)
+            return self._with_request_id(failure, request_id)
+        body = await request.body()
+        map_log["request_bytes"] = len(body)
+        try:
+            prepared = await run_in_threadpool(self._prepare, protocol, body, request_id)
+        except ConversionError as error:
+            self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error.body))
+            return self._with_request_id(self._conversion_error_response(protocol, error), request_id)
+        except ServiceError as error:
+            self._finish_log(map_log, start_time, error.status_code, "rejected", None, error.detail or str(error))
+            return self._with_request_id(self._error_response(protocol, error), request_id)
+        map_log["prompt_tokens"] = prepared.generation.prompt_tokens
+        self._finish_log(map_log, start_time, 200, "counted", None)
+        return self._with_request_id(JSONResponse({"input_tokens": prepared.generation.prompt_tokens}), request_id)
 
     async def _list_models(self, request: Request) -> Response:
         """List the served model in the OpenAI format."""
@@ -490,6 +539,7 @@ class Service:
                 starts_in_reasoning=thinking_stage is not None and thinking_stage.starts_in_reasoning(),
                 inference_options=converted.inference_options,
                 is_answer_kept=not conversation.thinking_mode or has_tool_prompt,
+                system_fingerprint=self._system_fingerprint,
             ),
         )
 

@@ -102,10 +102,11 @@ def main() -> None:
     parser.add_argument(
         "--reasoning-content-behavior",
         choices=list(Service.MAP_REASONING_CONTENT_BEHAVIORS),
-        default="fill_empty",
+        default="reject",
         help=(
-            "a thinking-mode assistant turn without reasoning_content: fill_empty fills it with an empty string; "
-            "reject answers 400 where DeepSeek's API does (after the last user message, with tool calls or tools)"
+            "a thinking-mode assistant turn without reasoning_content: reject (the default) answers 400 where "
+            "DeepSeek's API does (after the last user message, with tool calls or tools); fill_empty fills it "
+            "with an empty string"
         ),
     )
     args = parser.parse_args()

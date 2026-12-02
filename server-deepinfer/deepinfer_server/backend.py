@@ -24,6 +24,7 @@ class GenerationRequest:
         is_answer_kept: whether the next turn's prompt renders this answer as the model wrote it
             (outside thinking mode, or with tools, where earlier reasoning stays); only then is
             the answer worth writing back to the prefix cache
+        system_fingerprint: the serving setup's fingerprint, sent with the answer's first chunk
     """
 
     request_id: str
@@ -34,6 +35,7 @@ class GenerationRequest:
     starts_in_reasoning: bool
     inference_options: InferenceOptions
     is_answer_kept: bool = True
+    system_fingerprint: str | None = None
 
 
 class InferenceBackend:
@@ -133,6 +135,7 @@ class MockBackend(InferenceBackend):
                 prompt_tokens=request.prompt_tokens,
                 prompt_cache_hit_tokens=0,
             ),
+            system_fingerprint=request.system_fingerprint,
         )
         list_output_ids = list(self._list_answer_ids)
         if request.starts_in_reasoning:

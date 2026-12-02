@@ -300,6 +300,7 @@ class DeepInferBackend(InferenceBackend):
                     prompt_tokens=request.prompt_tokens,
                     prompt_cache_hit_tokens=cached_tokens,
                 ),
+                system_fingerprint=request.system_fingerprint,
             )
             while True:
                 if isinstance(event, PrefillEvent):
