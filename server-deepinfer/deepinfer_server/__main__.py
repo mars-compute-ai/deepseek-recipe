@@ -13,7 +13,12 @@ from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
 
-CONTEXT_LIMIT_DEFAULT = 1048576
+# DeepSeek-V4.1-Flash-1017's context window; the deepinfer backend serves --max-model-len of it
+MODEL_CONTEXT_WINDOW = 1048576
+CONTEXT_LIMIT_DEFAULT = MODEL_CONTEXT_WINDOW
+# half the window; raising it needs the GPU memory of a longer KV cache, so it is not raised blindly
+MAX_MODEL_LEN_DEFAULT = 524288
+START_LOGGER_NAME = "deepinfer_server.start"
 WARMUP_PREFILL_LENGTHS_DEFAULT = "4096,16384,32768,65536,100000,160000"
 HEARTBEAT_SECONDS_DEFAULT = 15.0
 # deepseek-recipe's bundled V4.1 tokenizer: the checkpoint's own file spells the image token differently
@@ -54,7 +59,15 @@ def main() -> None:
     parser.add_argument("--model-alias", action="append", default=["deepseek-flash", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash-1017"])
     parser.add_argument("--api-key-file", type=Path, help="a file holding the bearer key; omitted, any request is accepted")
     parser.add_argument("--tokenizer", type=Path, default=TOKENIZER_DEFAULT)
-    parser.add_argument("--context-limit", type=int, help="the tokens a request may reach; the engine's --max-model-len with the deepinfer backend, else 1M")
+    parser.add_argument(
+        "--context-limit",
+        type=int,
+        help=(
+            "the tokens a request's prompt plus output may reach, reported as context_limit on /info; "
+            f"--max-model-len with the deepinfer backend ({MAX_MODEL_LEN_DEFAULT:,} by default), "
+            f"else the model's window of {MODEL_CONTEXT_WINDOW:,}"
+        ),
+    )
     parser.add_argument("--heartbeat-seconds", type=float, default=HEARTBEAT_SECONDS_DEFAULT)
     parser.add_argument("--deployment", default="dev", help="the image tag or build named in the access log")
     parser.add_argument("--access-log", type=Path, required=True, help="JSON lines, one per request")
@@ -65,7 +78,16 @@ def main() -> None:
     parser.add_argument("--prompt-dp-size", type=int, help="the prompt instance's ranks with --pd (default: --dp-size), e.g. 3 for 3P+5D")
     parser.add_argument("--pd", action="store_true", help="prefill on GPUs [0, prompt) and decode on the next dp, KV over Mooncake")
     parser.add_argument("--pd-transport", choices=["nvlink_intra", "rdma", "tcp"], default="nvlink_intra")
-    parser.add_argument("--max-model-len", type=int, default=524288)
+    parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=MAX_MODEL_LEN_DEFAULT,
+        help=(
+            f"the engine's longest prompt plus output, and the service's context limit unless --context-limit is set; "
+            f"default {MAX_MODEL_LEN_DEFAULT:,}, half the model's {MODEL_CONTEXT_WINDOW:,}-token window, "
+            "so requests past it are refused; a longer one needs the GPU memory for its KV cache"
+        ),
+    )
     parser.add_argument("--max-num-seqs", type=int, default=64, help="running requests per rank")
     parser.add_argument("--max-num-batched-tokens", type=int, default=16384, help="tokens per prefill step")
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.85)
@@ -77,6 +99,15 @@ def main() -> None:
     parser.add_argument("--warmup-decode-batch", type=int, help="requests per decode rank of the warm-up's decode wave; --max-num-seqs by default")
     parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
+    parser.add_argument(
+        "--reasoning-content-behavior",
+        choices=list(Service.MAP_REASONING_CONTENT_BEHAVIORS),
+        default="fill_empty",
+        help=(
+            "a thinking-mode assistant turn without reasoning_content: fill_empty fills it with an empty string; "
+            "reject answers 400 where DeepSeek's API does (after the last user message, with tool calls or tools)"
+        ),
+    )
     args = parser.parse_args()
 
     access_logger = logging.getLogger(Service.LOGGER_NAME)
@@ -90,6 +121,27 @@ def main() -> None:
 
     if args.context_limit is None:
         args.context_limit = args.max_model_len if args.backend == "deepinfer" else CONTEXT_LIMIT_DEFAULT
+    start_logger = logging.getLogger(START_LOGGER_NAME)
+    start_logger.setLevel(logging.INFO)
+    start_logger.addHandler(logging.StreamHandler())
+    start_logger.propagate = False
+    start_logger.info(
+        f"context limit {args.context_limit} tokens per request, prompt plus output, of the model's {MODEL_CONTEXT_WINDOW}-token window"
+        + (f" (engine --max-model-len {args.max_model_len})" if args.backend == "deepinfer" else "")
+    )
+    engine_logger.info(
+        json.dumps(
+            {
+                "start": {
+                    "backend": args.backend,
+                    "context_limit": args.context_limit,
+                    "model_context_window": MODEL_CONTEXT_WINDOW,
+                    "max_model_len": args.max_model_len if args.backend == "deepinfer" else None,
+                    "reasoning_content_behavior": args.reasoning_content_behavior,
+                }
+            }
+        )
+    )
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     api_key = args.api_key_file.read_text().strip() if args.api_key_file else None
     config = ServiceConfig(
@@ -99,11 +151,14 @@ def main() -> None:
         context_limit=args.context_limit,
         heartbeat_seconds=args.heartbeat_seconds,
         deployment=args.deployment,
+        reasoning_content_behavior=args.reasoning_content_behavior,
         map_info={
             "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "deepinfer_commit": ServiceInfo.git_commit(args.deepinfer_root),
             "recipe_commit": ServiceInfo.git_commit(Path(__file__).resolve().parents[2]),
             "context_limit": args.context_limit,
+            "model_context_window": MODEL_CONTEXT_WINDOW,
+            "reasoning_content_behavior": args.reasoning_content_behavior,
             "max_running_requests": args.max_num_seqs * args.dp_size if args.backend == "deepinfer" else None,
             "layout": (f"{args.prompt_dp_size or args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
             "prefix_cache": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1",

@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
 import time
@@ -20,6 +21,7 @@ from deepseek_recipe import MessagesRequest
 from deepseek_recipe import MessagesResponse
 from deepseek_recipe import ModelVersion
 from deepseek_recipe import OpenCvImagePreprocessor
+from deepseek_recipe import ReasoningContentBehavior
 from deepseek_recipe import ReqwestImageFetcher
 from deepseek_recipe import ResponsesRequest
 from deepseek_recipe import ResponsesResponse
@@ -47,6 +49,9 @@ class ServiceConfig:
         heartbeat_seconds: the idle time after which a stream sends a keep-alive
         deployment: the image tag or build the access log names
         map_info: what GET /info reports: model, commits, image tag, limits
+        reasoning_content_behavior: fill_empty fills a thinking-mode assistant turn's missing
+            reasoning_content; reject answers 400 where DeepSeek's API requires it passed back
+            (after the last user message, with tool calls or tools)
     """
 
     served_model_name: str
@@ -56,6 +61,76 @@ class ServiceConfig:
     heartbeat_seconds: float
     deployment: str
     map_info: dict
+    reasoning_content_behavior: str = "fill_empty"
+
+
+class DestinationFilter:
+    """The addresses the image fetcher may connect to: global unicast only.
+
+    The fetcher asks about every resolved address of an image URL's host and of each
+    redirect target before it connects, so a name resolving to an internal address is
+    refused as an address literal is. IPv4-mapped IPv6 addresses are judged as IPv4.
+    """
+
+    LIST_BLOCKED_IPV4 = [
+        ipaddress.ip_network(cidr)
+        for cidr in (
+            "0.0.0.0/8",  # this network, the unspecified address
+            "10.0.0.0/8",  # private
+            "100.64.0.0/10",  # carrier-grade NAT, cloud metadata such as 100.100.100.200
+            "127.0.0.0/8",  # loopback
+            "169.254.0.0/16",  # link-local, cloud metadata 169.254.169.254
+            "172.16.0.0/12",  # private
+            "192.0.0.0/24",  # IETF protocol assignments
+            "192.0.2.0/24",  # documentation
+            "192.88.99.0/24",  # 6to4 relay anycast
+            "192.168.0.0/16",  # private
+            "198.18.0.0/15",  # benchmarking
+            "198.51.100.0/24",  # documentation
+            "203.0.113.0/24",  # documentation
+            "224.0.0.0/4",  # multicast
+            "240.0.0.0/4",  # reserved, limited broadcast
+        )
+    ]
+    # IPv6 is allowed only inside global unicast, which leaves out ::, ::1, fc00::/7, fe80::/10,
+    # ff00::/8 and the NAT64 prefix 64:ff9b::/96
+    IPV6_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+    LIST_BLOCKED_IPV6 = [
+        ipaddress.ip_network(cidr)
+        for cidr in (
+            "2001::/23",  # IETF protocol assignments, Teredo among them
+            "2001:db8::/32",  # documentation
+            "2002::/16",  # 6to4, which can carry any IPv4 address
+            "3fff::/20",  # documentation
+        )
+    ]
+
+    @classmethod
+    def allows(
+        cls,
+        _host: str,
+        address: str,
+    ) -> bool:
+        """Whether the fetcher may connect to one resolved address.
+
+        Args:
+            _host: the host of the image URL or redirect target
+            address: one address it resolved to, such as "10.0.0.1"
+
+        Returns:
+            True for a global unicast address, False for anything else or an unreadable address
+        """
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return False
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.version == 4:
+            is_blocked = any(ip in network for network in cls.LIST_BLOCKED_IPV4)
+        else:
+            is_blocked = ip not in cls.IPV6_GLOBAL_UNICAST or any(ip in network for network in cls.LIST_BLOCKED_IPV6)
+        return not is_blocked and ip.is_global and not ip.is_multicast
 
 
 @dataclass(frozen=True)
@@ -95,17 +170,28 @@ class PreparedRequest:
 
 
 class ServiceError(Exception):
-    """A request failure the service answers with an HTTP status of its own choice."""
+    """A request failure the service answers with an HTTP status of its own choice.
+
+    Attributes:
+        status_code: the HTTP status
+        error_type: the error type of the protocol's envelope
+        param: the request parameter at fault, which the OpenAI envelope names
+        detail: what only the access log records, such as the image fetcher's own error
+    """
 
     def __init__(
         self,
         message: str,
         status_code: int,
         error_type: str,
+        param: str | None = None,
+        detail: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_type = error_type
+        self.param = param
+        self.detail = detail
 
 
 class Service:
@@ -144,7 +230,43 @@ class Service:
     STATUS_BAD_REQUEST = 400
     STATUS_UNAVAILABLE = 503
     SET_SERVER_IMAGE_ERRORS = {"Client", "TokenBudget"}
-    KEEPALIVE_OPENAI = ": ping\n\n"
+    IMAGE_UNSUPPORTED_MESSAGE = (
+        "You have uploaded an unsupported image. Please make sure your image is valid and has one of the "
+        "following formats: webp, png, jpeg, and gif."
+    )
+    # Fetch, FetchStatus and DestinationRejected share one text, so a reply never tells whether
+    # a host resolved, answered, or resolved to an address the filter refuses
+    IMAGE_FETCH_MESSAGE = "An image could not be downloaded from its URL; only public internet addresses are fetched."
+    IMAGE_TOKEN_BUDGET_MESSAGE = "An image could not be fitted into the image token budget."
+    MAP_IMAGE_ERROR_MESSAGES = {
+        "Unsupported": "An image operation is not supported by this deployment.",
+        "UrlTooLong": "An image URL is longer than the limit allows.",
+        "InvalidUrl": "An image URL is invalid: it must be an http or https URL.",
+        "TooManyImages": "The request carries more images than the limit allows.",
+        "ImageTooLarge": "An image is larger than the limit allows.",
+        "TotalSizeTooLarge": "The request's images together are larger than the limit allows.",
+        "InvalidDataUrl": IMAGE_UNSUPPORTED_MESSAGE,
+        "EmptyImage": IMAGE_UNSUPPORTED_MESSAGE,
+        "UnsupportedMediaType": IMAGE_UNSUPPORTED_MESSAGE,
+        "ImageDimensionsTooLarge": IMAGE_UNSUPPORTED_MESSAGE,
+        "Decode": IMAGE_UNSUPPORTED_MESSAGE,
+        "Resize": IMAGE_UNSUPPORTED_MESSAGE,
+        "Encode": IMAGE_UNSUPPORTED_MESSAGE,
+        "EncodeFailed": IMAGE_UNSUPPORTED_MESSAGE,
+        "TokenBudget": IMAGE_TOKEN_BUDGET_MESSAGE,
+        "Fetch": IMAGE_FETCH_MESSAGE,
+        "FetchStatus": IMAGE_FETCH_MESSAGE,
+        "DestinationRejected": IMAGE_FETCH_MESSAGE,
+        "Client": "The image fetcher is unavailable.",
+    }
+    IMAGE_ERROR_MESSAGE_DEFAULT = "An image in the request could not be used."
+    IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
+    LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
+    MAP_REASONING_CONTENT_BEHAVIORS = {
+        "fill_empty": ReasoningContentBehavior.FillEmpty,
+        "reject": ReasoningContentBehavior.Reject,
+    }
+    KEEPALIVE_OPENAI = ": keep-alive\n\n"
     KEEPALIVE_ANTHROPIC = 'event: ping\ndata: {"type": "ping"}\n\n'
     KEEPALIVE_JSON = "\n"
     LOGGER_NAME = "deepinfer_server.access"
@@ -159,9 +281,17 @@ class Service:
         self._backend = backend
         self._tokenizer = tokenizer
         self._encoding = DeepseekV41Encoding().with_tokenizer(tokenizer)
-        self._options = ConversionOptions()
+        reasoning_content_behavior = self.MAP_REASONING_CONTENT_BEHAVIORS.get(config.reasoning_content_behavior)
+        if reasoning_content_behavior is None:
+            raise ValueError(
+                f"reasoning_content_behavior must be one of {sorted(self.MAP_REASONING_CONTENT_BEHAVIORS)}, "
+                f"not {config.reasoning_content_behavior!r}"
+            )
+        self._options = ConversionOptions().with_reasoning_content_behavior(reasoning_content_behavior)
         for model_id in [config.served_model_name, *config.list_model_aliases]:
             self._options = self._options.with_model_alias(model_id, ModelVersion.DeepseekV41Flash)
+        # clients supply image URLs, so the fetcher connects only to public addresses
+        self._image_fetcher = ReqwestImageFetcher().with_destination_filter(DestinationFilter.allows)
         self._logger = logging.getLogger(self.LOGGER_NAME)
 
     def build_app(self) -> FastAPI:
@@ -277,7 +407,7 @@ class Service:
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error.body))
             return self._with_request_id(self._conversion_error_response(protocol, error), request_id)
         except ServiceError as error:
-            self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error))
+            self._finish_log(map_log, start_time, error.status_code, "rejected", None, error.detail or str(error))
             return self._with_request_id(self._error_response(protocol, error), request_id)
         map_log["prepare_seconds"] = round(time.monotonic() - start_time, 4)
         map_log["prompt_tokens"] = prepared.generation.prompt_tokens
@@ -301,31 +431,46 @@ class Service:
         body: bytes,
         request_id: str,
     ) -> PreparedRequest:
-        """Convert, render and encode a request, and resolve its images."""
+        """Convert, render and encode a request, and resolve its images.
+
+        What the backend cannot serve is refused here with a 400, before any image is fetched
+        and before the response starts, rather than dropped or failed mid-stream.
+        """
         try:
             protocol_request = protocol.request_type(body)
         except ValueError as error:
             raise ServiceError(str(error), self.STATUS_BAD_REQUEST, "invalid_request_error") from error
         model = protocol_request.model
         converted = protocol_request.convert(self._options)
+        options = converted.inference_options
+        if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
+            param = "logprobs" if options.top_logprobs is None else "top_logprobs"
+            raise ServiceError(
+                self.LOGPROBS_NOT_SERVED_MESSAGE.format(param=param),
+                self.STATUS_BAD_REQUEST,
+                "invalid_request_error",
+                param=param,
+            )
         rendered = self._encoding.render_conversation(converted.conversation)
+        if rendered.image_sources and not self._backend.serves_images():
+            raise ServiceError(self.IMAGES_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
         list_token_ids = self._encoding.encode(converted.conversation)
         list_images = []
         image_token_adjustment = 0
         if rendered.image_sources:
             try:
-                resolver = ImageResolver(ReqwestImageFetcher(), OpenCvImagePreprocessor())
+                resolver = ImageResolver(self._image_fetcher, OpenCvImagePreprocessor())
                 multimodal = resolver.resolve(rendered.image_sources, ImageQuota())
                 image_token_adjustment = multimodal.image_token_adjustment()
             except ImageError as error:
-                is_server_fault = error.kind in self.SET_SERVER_IMAGE_ERRORS
-                raise ServiceError(
-                    str(error),
-                    self.STATUS_INTERNAL if is_server_fault else self.STATUS_BAD_REQUEST,
-                    "api_error" if is_server_fault else "invalid_request_error",
-                ) from error
+                raise self._image_error(error) from error
             except CalcResizeError as error:
-                raise ServiceError(str(error), self.STATUS_INTERNAL, "api_error") from error
+                raise ServiceError(
+                    self.IMAGE_TOKEN_BUDGET_MESSAGE,
+                    self.STATUS_INTERNAL,
+                    "api_error",
+                    detail=f"CalcResizeError: {error}",
+                ) from error
             list_images = multimodal.images
         prompt_tokens = len(list_token_ids) + image_token_adjustment
         max_tokens = converted.resolve_max_tokens(prompt_tokens, self._config.context_limit)
@@ -473,6 +618,18 @@ class Service:
             ServiceError(map_error["message"], error.status_code, map_error.get("type") or "invalid_request_error"),
         )
 
+    def _image_error(self, error: ImageError) -> ServiceError:
+        """Answer an image failure with its kind's fixed text; the fetcher's own text, which can tell
+        what an address answered, goes to the access log only."""
+        kind = getattr(error, "kind", None)
+        is_server_fault = kind in self.SET_SERVER_IMAGE_ERRORS
+        return ServiceError(
+            self.MAP_IMAGE_ERROR_MESSAGES.get(kind, self.IMAGE_ERROR_MESSAGE_DEFAULT),
+            self.STATUS_INTERNAL if is_server_fault else self.STATUS_BAD_REQUEST,
+            "api_error" if is_server_fault else "invalid_request_error",
+            detail=f"ImageError {kind}: {error}",
+        )
+
     @staticmethod
     def _error_response(
         protocol: Protocol,
@@ -482,7 +639,7 @@ class Service:
         if protocol.is_anthropic:
             content = {"type": "error", "error": {"type": error.error_type, "message": str(error)}}
         else:
-            content = {"error": {"message": str(error), "type": error.error_type, "param": None, "code": None}}
+            content = {"error": {"message": str(error), "type": error.error_type, "param": error.param, "code": None}}
         return JSONResponse(content, status_code=error.status_code)
 
     def _with_request_id(
