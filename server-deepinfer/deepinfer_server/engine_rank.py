@@ -213,6 +213,11 @@ class EngineRank:
             os.environ["DEEPINFER_PD_TRANSPORT"] = self._config.pd_transport
         if role == self.ROLE_PROMPT:
             os.environ["DEEPINFER_ZERO_OVERHEAD_SCHEDULING"] = "0"
+        # the prompt and completion instances may pad different numbers of redundant experts: prefill gains more from
+        # balance, decode from fewer expert bytes per GPU
+        extra_experts = os.environ.get(f"DEEPINFER_SERVER_{role.upper()}_EXTRA_EXPERTS")
+        if role != self.ROLE_OFF and extra_experts:
+            os.environ["DEEPINFER_OVERRIDE_NUM_EXTRA_EXPERTS"] = extra_experts
         from _config import create_llm
         from _config import setup_common_env
 
