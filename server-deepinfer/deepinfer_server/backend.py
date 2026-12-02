@@ -71,6 +71,14 @@ class InferenceBackend:
         """The start-up warm-up's state and what it ran, or None for a backend without one."""
         return None
 
+    def serves_images(self) -> bool:
+        """Whether the backend reads `list_images`; the service refuses image requests with a 400 before any fetch otherwise."""
+        return False
+
+    def serves_logprobs(self) -> bool:
+        """Whether the backend returns token log probabilities; the service refuses `logprobs` and `top_logprobs` otherwise."""
+        return False
+
     async def flush_cache(self) -> int:
         """Drop every cached prefix.
 
@@ -106,6 +114,10 @@ class MockBackend(InferenceBackend):
     def describe(self) -> str:
         """Name the mock backend."""
         return "mock"
+
+    def serves_images(self) -> bool:
+        """The mock takes images and ignores them, so tests reach image resolution."""
+        return True
 
     async def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
         """Stream the fixed answer within the request's output budget.

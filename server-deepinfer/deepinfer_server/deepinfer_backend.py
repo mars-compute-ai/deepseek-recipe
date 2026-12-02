@@ -213,6 +213,14 @@ class DeepInferBackend(InferenceBackend):
             return f"deepinfer pd prompt ep{prompt_size}dp{prompt_size} + completion ep{size}dp{size}"
         return f"deepinfer ep{size}dp{size}"
 
+    def serves_images(self) -> bool:
+        """No: a rank adds every request with empty multi_modal_data, so image bytes never reach the engine."""
+        return False
+
+    def serves_logprobs(self) -> bool:
+        """No: SamplingParams is sent no log-probability setting and a rank reads only token ids from RequestOutput."""
+        return False
+
     async def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
         """Run one request on the least loaded rank and stream its tokens.
 
@@ -228,6 +236,7 @@ class DeepInferBackend(InferenceBackend):
         if not self.is_ready():
             raise BackendError(self._failure or "the engine is starting")
         if request.list_images:
+            # the service refuses image requests before this, as serves_images() says
             raise BackendError("images are not served by this backend yet")
         stream = self._run(
             request=request,
@@ -448,7 +457,11 @@ class DeepInferBackend(InferenceBackend):
         return f"{self._prompt_dp_size}P+{size}D" if self._is_pd else f"EP{size}DP{size}"
 
     def _sampling_arguments(self, request: GenerationRequest) -> dict:
-        """Translate the request's inference options into DeepInfer's SamplingParams."""
+        """Translate the request's inference options into DeepInfer's SamplingParams.
+
+        presence_penalty and frequency_penalty are not sent: the recipe validates and then drops them,
+        and no DeepInfer SamplingParams field for them is established here (a known difference).
+        """
         options = request.inference_options
         map_sampling = {
             "temperature": self.TEMPERATURE_DEFAULT if options.temperature is None else options.temperature,
