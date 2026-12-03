@@ -62,6 +62,8 @@ On B300 the entrypoint reads the RoCE v2 GID index DeepEP's GIN needs from the h
 (`NCCL_IB_GID_INDEX=auto`; it logs the index it picked). Where it picks the wrong one, set the number:
 `-e NCCL_IB_GID_INDEX=<n>`. The Engram tables sit on the GPUs (peer table, read over NVLink) on both hardwares; their rows come from the run's
 model directory (`DEEPINFER_HF_MODEL_DIR`), or from `-e DEEPINFER_ENGRAM_HF_DIR=<dir>` when set.
+`-e DEEPINFER_ENGRAM_PEER_TABLE=0` turns the peer table off (Engram then goes over DeepEP's GIN and the NIC); DeepInfer
+takes `0`/`1`/`false`/`true` in any case and refuses other values such as `yes`.
 
 On a VM whose GPUs report `numa_node` -1, the engine refuses to bind CPUs ("NUMA metadata is unavailable"); bind a
 file holding the node over each GPU's `numa_node`, as spheron-b300 does:
