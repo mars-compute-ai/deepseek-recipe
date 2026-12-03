@@ -204,7 +204,9 @@ for path in "$DEEPINFER_HF_MODEL_DIR" "$DEEPINFER_SERVER_API_KEY_FILE"; do
 done
 # The Engram peer table reads its rows from the checkpoint: the model directory of this run unless
 # DEEPINFER_ENGRAM_HF_DIR is set, so a run that mounts the weights elsewhere (-e DEEPINFER_HF_MODEL_DIR) needs nothing more
-if [ "${DEEPINFER_ENGRAM_PEER_TABLE:-0}" = 1 ]; then
+# on as DeepInfer reads it (environ.py: 1 or true, any case); anything else DeepInfer refuses or reads as off
+engram_peer_table=${DEEPINFER_ENGRAM_PEER_TABLE:-0}
+if [ "${engram_peer_table,,}" = 1 ] || [ "${engram_peer_table,,}" = true ]; then
     export DEEPINFER_ENGRAM_HF_DIR=${DEEPINFER_ENGRAM_HF_DIR:-$DEEPINFER_HF_MODEL_DIR}
     if ! [ -d "$DEEPINFER_ENGRAM_HF_DIR" ]; then
         log "DEEPINFER_ENGRAM_HF_DIR=$DEEPINFER_ENGRAM_HF_DIR is missing; mount the weights there or set it"
