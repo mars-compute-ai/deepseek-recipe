@@ -244,13 +244,26 @@ class DeepInferBackend(InferenceBackend):
         return self._is_serving_sampling_adjustments
 
     def vocab_size(self) -> int | None:
-        """The checkpoint's `vocab_size` (config.json), read once; DeepInfer rejects a token id at or above it."""
+        """The checkpoint's vocabulary size, read once from config.json: `vocab_size`, or `text_config.vocab_size`
+        where the top level has none (DeepSeek-V4.1-Flash, a multimodal config); DeepInfer rejects a token id at or
+        above it. None when neither is there."""
         if self._vocab_size is None:
+            self._vocab_size = 0
             try:
                 with open(os.path.join(self._config.model_path, "config.json")) as file:
-                    self._vocab_size = int(json.load(file)["vocab_size"])
-            except (OSError, ValueError, KeyError, TypeError):
-                self._vocab_size = 0
+                    map_config = json.load(file)
+                value = map_config.get("vocab_size")
+                if value is None and isinstance(map_config.get("text_config"), dict):
+                    value = map_config["text_config"].get("vocab_size")
+                if value is not None:
+                    self._vocab_size = int(value)
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+            if not self._vocab_size:
+                logging.getLogger(self.LOGGER_NAME).warning(
+                    "no vocab_size in %s/config.json; logit_bias token ids are left to the engine to check",
+                    self._config.model_path,
+                )
         return self._vocab_size or None
 
     SET_SAMPLING_ADJUSTMENT_FIELDS = {"logit_bias", "presence_penalty", "frequency_penalty"}
