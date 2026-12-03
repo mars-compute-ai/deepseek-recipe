@@ -584,12 +584,17 @@ class Service:
                     list_outputs = processor.finish()
                 else:
                     list_outputs = processor.push(chunk)
-                for output in list_outputs:
-                    if is_stream:
+                if is_stream:
+                    # the frames of one chunk leave as one write
+                    list_frames = []
+                    for output in list_outputs:
                         event = protocol.response_type.sse_event_name(output)
                         prefix = f"event: {event}\n" if event is not None else ""
-                        yield f"{prefix}data: {output.to_json()}\n\n"
-                    else:
+                        list_frames.append(f"{prefix}data: {output.to_json()}\n\n")
+                    if list_frames:
+                        yield "".join(list_frames)
+                else:
+                    for output in list_outputs:
                         response.accumulate(output)
             if is_stream:
                 done = protocol.response_type.sse_done_data()
@@ -626,10 +631,19 @@ class Service:
                 except TimeoutError:
                     yield keepalive
                     continue
+                # whatever the pump queued meanwhile leaves in the same write
+                list_frames = [frame]
+                while frame is not None and not queue.empty():
+                    frame = queue.get_nowait()
+                    list_frames.append(frame)
+                if frame is None:
+                    list_frames.pop()
+                text = "".join(list_frames)
+                if text:
+                    usage = self._extract_usage_of_frames(list_frames) or usage
+                    yield text
                 if frame is None:
                     break
-                usage = self._extract_usage(frame) or usage
-                yield frame
             state = "completed"
             await pump
         except Exception as error:
@@ -723,6 +737,17 @@ class Service:
         """Return the response with the request id header set."""
         response.headers[self.HEADER_REQUEST_ID] = request_id
         return response
+
+    @classmethod
+    def _extract_usage_of_frames(cls, list_frames: list[str]) -> dict | None:
+        """The last usage object any of the frames carries; one frame may hold several SSE events."""
+        usage = None
+        for frame in list_frames:
+            if '"usage"' not in frame:
+                continue
+            for event in frame.split("\n\n") if frame.startswith(("data:", "event:")) else [frame]:
+                usage = cls._extract_usage(event) or usage
+        return usage
 
     @staticmethod
     def _extract_usage(text: str) -> dict | None:
