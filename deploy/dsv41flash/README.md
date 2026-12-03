@@ -58,6 +58,14 @@ docker run -d --name dsv41flash --gpus all --network host --ipc host --privilege
     <image>
 ```
 
+On B300 the entrypoint reads the RoCE v2 GID index DeepEP's GIN needs from the host's GID tables
+(`NCCL_IB_GID_INDEX=auto`; it logs the index it picked). Where it picks the wrong one, set the number:
+`-e NCCL_IB_GID_INDEX=<n>`. The Engram tables sit on the GPUs (peer table, read over NVLink) on both hardwares.
+
+On a VM whose GPUs report `numa_node` -1, the engine refuses to bind CPUs ("NUMA metadata is unavailable"); bind a
+file holding the node over each GPU's `numa_node`, as spheron-b300 does:
+`--mount type=bind,source=<file with 0>,target=/sys/bus/pci/devices/<bus>/numa_node,readonly` per GPU.
+
 The service is ready when `curl http://127.0.0.1:8100/health` returns 200. Stop it with
 `docker stop -t 60 dsv41flash`: the entrypoint then stops the server and Mooncake and unlinks the `/dev/shm`
 names they left, which takes longer than the default 10 s. The entrypoint itself takes about 9 s; on a B200 with
