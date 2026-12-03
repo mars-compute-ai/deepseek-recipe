@@ -2,8 +2,8 @@ import asyncio
 import hashlib
 import ipaddress
 import json
-import re
 import logging
+import re
 import time
 import uuid
 from collections.abc import AsyncIterator
