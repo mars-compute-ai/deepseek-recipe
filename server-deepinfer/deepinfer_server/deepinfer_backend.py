@@ -94,6 +94,9 @@ class DeepInferBackend(InferenceBackend):
     MAP_SCHEMA_TYPES = {"json": "json", "regex": "regex"}
     SCHEMA_ANY_JSON = "{}"
     SET_FAILED_REASONS = {"FINISHED_IGNORED", "FINISHED_SO_FAILED", "FINISHED_VE_FAILED", "FINISHED_PREEMPTED"}
+    RANK_FAILED_REASON = "FINISHED_RANK_FAILED"
+    """The end the backend itself gives every request in flight when a rank fails: no engine event will come for them."""
+    WATCHDOG_INTERVAL_SECONDS = 1.0
     PD_MASTER_PORT_PROMPT = 29610
     PD_MASTER_PORT_COMPLETION = 29710
     WARMUP_PREFILL_MAX_TOKENS = 16
@@ -162,6 +165,8 @@ class DeepInferBackend(InferenceBackend):
         self._outbox = self._context.Queue()
         self._list_inboxes = [self._context.Queue() for _ in range(self._num_ranks)]
         self._list_processes = []
+        # (pd role, dp rank) of each process in _list_processes, for the watchdog's failure notice
+        self._list_process_ranks: list[tuple[str, int]] = []
         self._list_load = [0] * config.dp_size
         self._map_streams: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue, int]] = {}
         self._set_ready_ranks: set[tuple[str, int]] = set()
@@ -169,6 +174,7 @@ class DeepInferBackend(InferenceBackend):
         self._lock = threading.Lock()
         self._reader = threading.Thread(target=self._read_outbox, daemon=True)
         self._warmer = threading.Thread(target=self._warm_up, daemon=True, name="warmup")
+        self._watchdog = threading.Thread(target=self._watch_processes, daemon=True, name="rank-watchdog")
 
     @staticmethod
     def _warmup_lengths(warmup: WarmupConfig, config: RankConfig) -> list[int]:
@@ -194,8 +200,10 @@ class DeepInferBackend(InferenceBackend):
                 )
                 process.start()
                 self._list_processes.append(process)
+                self._list_process_ranks.append((rank_config.pd_role, dp_rank))
             inbox_offset += rank_config.dp_size
         self._reader.start()
+        self._watchdog.start()
         if self._warmup is not None:
             self._warmer.start()
 
@@ -270,6 +278,9 @@ class DeepInferBackend(InferenceBackend):
         events: asyncio.Queue[TokenEvent] = asyncio.Queue()
         prompt_rank = None
         with self._lock:
+            # checked under the lock the failure sweep takes, so a request is either refused here or ended by it
+            if self._failure is not None:
+                raise BackendError(self._failure)
             dp_rank = min(range(self._config.dp_size), key=lambda rank: self._list_load[rank])
             self._list_load[dp_rank] += 1
             if self._is_pd:
@@ -340,6 +351,8 @@ class DeepInferBackend(InferenceBackend):
                     break
                 event = await events.get()
             finish_reason = event.finish_reason
+            if event.finish_reason == self.RANK_FAILED_REASON:
+                raise BackendError(self._failure or "an engine rank failed")
             if event.finish_reason in self.SET_FAILED_REASONS:
                 raise BackendError(f"the engine ended the request: {event.finish_reason}")
             is_length = event.finish_reason in self.SET_LENGTH_REASONS
@@ -543,6 +556,8 @@ class DeepInferBackend(InferenceBackend):
         loop = asyncio.get_running_loop()
         future: asyncio.Future = loop.create_future()
         with self._lock:
+            if self._failure is not None:
+                raise BackendError(self._failure)
             self._list_flush_waiters.append((loop, future))
         self._list_inboxes[0].put(FlushCommand())
         event = await future
@@ -583,7 +598,11 @@ class DeepInferBackend(InferenceBackend):
     def _read_outbox(self) -> None:
         """Fan the ranks' events out to the requests waiting for them."""
         while True:
-            message = self._outbox.get()
+            try:
+                message = self._outbox.get()
+            except (EOFError, OSError):
+                # the queue was closed: the interpreter is exiting
+                return
             if isinstance(message, FlushEvent):
                 with self._lock:
                     list_waiters = self._list_flush_waiters
@@ -595,8 +614,8 @@ class DeepInferBackend(InferenceBackend):
                 if message.state == EngineRank.STATE_READY:
                     self._set_ready_ranks.add((message.pd_role, message.dp_rank))
                 else:
-                    self._failure = f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}"
-                if self._failure is not None or len(self._set_ready_ranks) == self._num_ranks:
+                    self._fail_in_flight(f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}")
+                if len(self._set_ready_ranks) == self._num_ranks:
                     self._ranks_ready.set()
                 continue
             # one lock and one wake-up per event loop for the whole message, not one per token: at a few hundred
@@ -610,6 +629,47 @@ class DeepInferBackend(InferenceBackend):
                         map_deliveries.setdefault(loop, []).append((events, event))
             for loop, list_deliveries in map_deliveries.items():
                 loop.call_soon_threadsafe(self._deliver, list_deliveries)
+
+    def _fail_in_flight(self, failure: str) -> None:
+        """Record the first rank failure and end every request and flush still waiting.
+
+        A failed rank sends no more events, and with expert parallelism its instance's other ranks stall in their
+        collectives, so a waiting request would otherwise hang until its client gives up (hours for a non-streamed
+        chat, seen on manifold). Every stream gets RANK_FAILED_REASON, which _run raises as a BackendError; new
+        requests are refused from here on, as /health reports.
+        """
+        with self._lock:
+            if self._failure is None:
+                self._failure = failure
+            list_streams = list(self._map_streams.items())
+            list_waiters = self._list_flush_waiters
+            self._list_flush_waiters = []
+        # whoever waits for the ranks to come up (the warm-up) stops waiting, as before
+        self._ranks_ready.set()
+        logging.getLogger(self.LOGGER_NAME).error(
+            "%s; ending %d requests in flight", failure.splitlines()[0], len(list_streams)
+        )
+        map_deliveries: dict[asyncio.AbstractEventLoop, list[tuple[asyncio.Queue, object]]] = {}
+        for request_id, (loop, events, _dp_rank) in list_streams:
+            end = TokenEvent(
+                request_id=request_id, token_id=None, is_finished=True, finish_reason=self.RANK_FAILED_REASON, prompt_len=0
+            )
+            map_deliveries.setdefault(loop, []).append((events, end))
+        for loop, list_deliveries in map_deliveries.items():
+            loop.call_soon_threadsafe(self._deliver, list_deliveries)
+        for loop, future in list_waiters:
+            loop.call_soon_threadsafe(future.set_result, FlushEvent(num_removed=-1, detail=failure))
+
+    def _watch_processes(self) -> None:
+        """Report a rank process that ended without a RankStatus (killed by a signal, the OOM killer, a crash in
+        native code) as a failure. It calls _fail_in_flight itself rather than writing to the outbox: a put from this
+        process would register multiprocessing's exit finalizer on the queue, which closes it under the reader."""
+        while self._failure is None:
+            time.sleep(self.WATCHDOG_INTERVAL_SECONDS)
+            for process, (pd_role, dp_rank) in zip(self._list_processes, self._list_process_ranks):
+                if process.exitcode is not None:
+                    self._fail_in_flight(f"{pd_role} rank {dp_rank} failed:\nthe rank process ended with exit code {process.exitcode}")
+                    return
 
     @staticmethod
     def _deliver(list_deliveries: list[tuple[asyncio.Queue, object]]) -> None:
