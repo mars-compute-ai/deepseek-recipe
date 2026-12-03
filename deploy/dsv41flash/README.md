@@ -60,7 +60,8 @@ docker run -d --name dsv41flash --gpus all --network host --ipc host --privilege
 
 On B300 the entrypoint reads the RoCE v2 GID index DeepEP's GIN needs from the host's GID tables
 (`NCCL_IB_GID_INDEX=auto`; it logs the index it picked). Where it picks the wrong one, set the number:
-`-e NCCL_IB_GID_INDEX=<n>`. The Engram tables sit on the GPUs (peer table, read over NVLink) on both hardwares.
+`-e NCCL_IB_GID_INDEX=<n>`. The Engram tables sit on the GPUs (peer table, read over NVLink) on both hardwares; their rows come from the run's
+model directory (`DEEPINFER_HF_MODEL_DIR`), or from `-e DEEPINFER_ENGRAM_HF_DIR=<dir>` when set.
 
 On a VM whose GPUs report `numa_node` -1, the engine refuses to bind CPUs ("NUMA metadata is unavailable"); bind a
 file holding the node over each GPU's `numa_node`, as spheron-b300 does:
