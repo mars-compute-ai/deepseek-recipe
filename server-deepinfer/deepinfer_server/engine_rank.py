@@ -158,6 +158,7 @@ class EngineRank:
     STATE_READY = "ready"
     STATE_FAILED = "failed"
     COMMAND_BATCH_MAX = 256
+    FINISH_DROPPED = "FINISHED_IGNORED"
 
     def __init__(
         self,
@@ -290,13 +291,26 @@ class EngineRank:
                         else None,
                         extra=map_extra or None,
                     )
-                    set_live.add(command.request_id)
                     list_prefill_events.append(
                         PrefillEvent(
                             request_id=command.request_id,
                             cached_tokens=0 if seq is None else seq.cached_hit_tokens,
                         )
                     )
+                    if seq is None:
+                        # the engine dropped the request (e.g. a token outside the vocabulary) and will never step
+                        # it: end it now instead of leaving the caller waiting
+                        list_prefill_events.append(
+                            TokenEvent(
+                                request_id=command.request_id,
+                                token_id=None,
+                                is_finished=True,
+                                finish_reason=self.FINISH_DROPPED,
+                                prompt_len=len(command.list_token_ids),
+                            )
+                        )
+                    else:
+                        set_live.add(command.request_id)
                 elif is_completion:
                     engine.abort_request(command.request_id)
                     set_live.discard(command.request_id)
