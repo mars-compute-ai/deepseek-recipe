@@ -18,6 +18,7 @@ from deepseek_recipe import DeepseekV41Encoding
 from deepseek_recipe import ImageError
 from deepseek_recipe import ImageQuota
 from deepseek_recipe import ImageResolver
+from deepseek_recipe import InferenceChunk
 from deepseek_recipe import MessagesRequest
 from deepseek_recipe import MessagesResponse
 from deepseek_recipe import ModelVersion
@@ -583,7 +584,7 @@ class Service:
                 except StopAsyncIteration:
                     list_outputs = processor.finish()
                 else:
-                    list_outputs = processor.push(chunk)
+                    list_outputs = self._push(processor, chunk, is_stream)
                 if is_stream:
                     # the frames of one chunk leave as one write
                     list_frames = []
@@ -606,6 +607,24 @@ class Service:
             with CancelScope(shield=True):
                 await inference.aclose()
             processor.close()
+
+    @staticmethod
+    def _push(processor: StreamProcessor, chunk: InferenceChunk, is_stream: bool) -> list:
+        """The protocol outputs of one backend chunk; when streaming, one token at a time.
+
+        The DeepInfer backend hands over every token of an engine step in one chunk (one wake-up of the event loop per
+        step). A stream still sends one SSE event per token, as before that batching: a client that times the gaps
+        between events (TPOT) must see the tokens of one step as separate events, not one event per step. They leave
+        in one write all the same (`_protocol_body` joins the frames of one chunk). The split drops log probabilities;
+        no backend makes a chunk with them, since requests for them are refused at prepare.
+        """
+        list_token_ids = chunk.token_ids if chunk.kind == "tokens" else None
+        if not is_stream or list_token_ids is None or len(list_token_ids) <= 1:
+            return processor.push(chunk)
+        list_outputs = []
+        for token_id in list_token_ids:
+            list_outputs.extend(processor.push(InferenceChunk.tokens([token_id])))
+        return list_outputs
 
     async def _relay_body(
         self,

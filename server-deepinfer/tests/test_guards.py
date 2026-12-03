@@ -10,6 +10,7 @@ import http.server
 import json
 import multiprocessing
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -21,6 +22,7 @@ from pathlib import Path
 import httpx
 import pytest
 from deepseek_recipe import ImageError
+from deepseek_recipe import InferenceChunk
 from deepseek_recipe import Tokenizer
 from fastapi.testclient import TestClient
 from deepinfer_server import deepinfer_backend
@@ -705,3 +707,42 @@ def test_usage_is_read_from_merged_sse_frames() -> None:
     anthropic = 'event: message_delta\ndata: {"type": "message_delta", "usage": {"output_tokens": 9}}\n\nevent: message_stop\ndata: {"type": "message_stop"}\n\n'
     assert Service._extract_usage_of_frames([anthropic]) == {"output_tokens": 9}
     assert Service._extract_usage_of_frames(['{"usage": {"total_tokens": 4}}']) == {"total_tokens": 4}
+
+
+class OneChunkBackend(MockBackend):
+    """The mock's answer in one tokens chunk, as the DeepInfer backend hands over the tokens of one engine step."""
+
+    async def generate(self, request: GenerationRequest):
+        list_token_ids = []
+        async for chunk in super().generate(request):
+            if chunk.kind == "tokens":
+                list_token_ids.extend(chunk.token_ids)
+                continue
+            if chunk.kind == "finish" and list_token_ids:
+                yield InferenceChunk.tokens(list_token_ids)
+            yield chunk
+
+
+def sse_events_without_ids(text: str) -> list[str]:
+    """The SSE events of a stream with the per-request id and timestamps blanked."""
+    list_events = []
+    for event in text.split("\n\n"):
+        if "data:" not in event:
+            continue
+        event = re.sub(r'"(id|created|created_at|item_id|signature)":("[^"]*"|\d+)', r'"\1":_', event)
+        event = re.sub(r'(msg|resp|rs|fc)_[0-9a-f]{8,}', r'\1_', event)
+        list_events.append(event)
+    return list_events
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses", "messages"])
+def test_tokens_of_one_chunk_stream_as_one_event_each(protocol: str) -> None:
+    """A client timing the gaps between SSE events sees one event per token, however the backend batches them."""
+    body = text_body(protocol, stream=True)
+    per_token = make_client(mock_backend()).post(MAP_PATHS[protocol], json=body).text
+    one_chunk = make_client(OneChunkBackend(tokenizer=TOKENIZER, token_interval_seconds=0.0)).post(
+        MAP_PATHS[protocol], json=body
+    ).text
+    list_per_token = sse_events_without_ids(per_token)
+    assert len(TOKENIZER.encode(MockBackend.MOCK_ANSWER)) > 1
+    assert sse_events_without_ids(one_chunk) == list_per_token
