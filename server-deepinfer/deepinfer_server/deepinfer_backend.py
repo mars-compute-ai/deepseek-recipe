@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import threading
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from dataclasses import replace
@@ -20,6 +21,7 @@ from deepinfer_server.engine_rank import AddCommand
 from deepinfer_server.engine_rank import EngineRank
 from deepinfer_server.engine_rank import FlushCommand
 from deepinfer_server.engine_rank import FlushEvent
+from deepinfer_server.engine_rank import LogprobsCommand
 from deepinfer_server.engine_rank import PrefillEvent
 from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.engine_rank import RankStatus
@@ -75,6 +77,48 @@ class WarmupReport:
         }
 
 
+class HandoffLogprobsJoin:
+    """Under P/D, pairs the tokens a completion rank admits with the log probabilities their prompt rank sampled them with.
+
+    The two ranks report through one queue in no fixed order, so a request's events are held, in order,
+    from an admitted token until its prompt rank's is_handed_off event arrives.
+    """
+
+    def __init__(self) -> None:
+        self._list_handed_off: deque[TokenEvent] = deque()
+        self._list_held: deque[TokenEvent] = deque()
+
+    def is_holding(self) -> bool:
+        """Whether an admitted token waits for its log probabilities."""
+        return bool(self._list_held)
+
+    def push(self, event: TokenEvent) -> list[TokenEvent]:
+        """Take one event of the request and return the events now ready, in order.
+
+        Raises:
+            BackendError: the prompt rank's token and the completion rank's admitted token differ
+        """
+        if event.is_handed_off:
+            self._list_handed_off.append(event)
+        else:
+            self._list_held.append(event)
+        list_ready = []
+        while self._list_held:
+            held = self._list_held[0]
+            if held.is_admitted:
+                if not self._list_handed_off:
+                    break
+                handed_off = self._list_handed_off.popleft()
+                if handed_off.token_id != held.token_id:
+                    raise BackendError(
+                        f"the prompt rank sampled token {handed_off.token_id} and the completion rank admitted {held.token_id}"
+                    )
+                held = replace(held, logprob=handed_off.logprob, list_top_logprobs=handed_off.list_top_logprobs)
+            self._list_held.popleft()
+            list_ready.append(held)
+        return list_ready
+
+
 class DeepInferBackend(InferenceBackend):
     """DeepInfer served online: one engine process per data-parallel rank of one EP group.
 
@@ -93,7 +137,18 @@ class DeepInferBackend(InferenceBackend):
     SET_LENGTH_REASONS = {"length", "FINISHED_LENGTH_CAPPED"}
     MAP_SCHEMA_TYPES = {"json": "json", "regex": "regex"}
     SCHEMA_ANY_JSON = "{}"
-    SET_FAILED_REASONS = {"FINISHED_IGNORED", "FINISHED_SO_FAILED", "FINISHED_VE_FAILED", "FINISHED_PREEMPTED"}
+    SET_FAILED_REASONS = {
+        "FINISHED_IGNORED",
+        "FINISHED_SO_FAILED",
+        "FINISHED_VE_FAILED",
+        "FINISHED_PREEMPTED",
+        EngineRank.FINISH_ADD_REFUSED,
+        EngineRank.FINISH_ENGINE_ABORTED,
+    }
+    # the largest top_logprobs the protocols accept, which every rank's sampler must return
+    TOP_LOGPROBS_MAX = 20
+    # how long an admitted token waits for its prompt rank's log probabilities, which follow within a step
+    HANDOFF_LOGPROBS_TIMEOUT_SECONDS = 30.0
     RANK_FAILED_REASON = "FINISHED_RANK_FAILED"
     """The end the backend itself gives every request in flight when a rank fails: no engine event will come for them."""
     WATCHDOG_INTERVAL_SECONDS = 1.0
@@ -170,6 +225,8 @@ class DeepInferBackend(InferenceBackend):
         self._list_load = [0] * config.dp_size
         self._map_streams: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue, int]] = {}
         self._set_ready_ranks: set[tuple[str, int]] = set()
+        # the smallest top-logprob capacity a ready rank reported, None until one does
+        self._min_top_logprobs: int | None = None
         self._failure: str | None = None
         self._lock = threading.Lock()
         self._reader = threading.Thread(target=self._read_outbox, daemon=True)
@@ -232,12 +289,21 @@ class DeepInferBackend(InferenceBackend):
         return f"deepinfer ep{size}dp{size}"
 
     def serves_images(self) -> bool:
-        """Whether the launch enabled images: their bytes and sizes then go to the prompt rank's vision encoder."""
-        return self._is_serving_images
+        """Whether the launch enabled images, outside P/D: their bytes and sizes then go to the vision encoder.
+
+        Never under P/D: a completion engine rebuilds a handed-off request from its prompt token ids, drops one
+        whose image token ids lie past the vocabulary (only a prompt engine allows them), and its rank fails and
+        stalls its EP group (8xB300 3P+5D, 2 December 2026). The image warm-up, which would do the same at start,
+        is skipped there too.
+        """
+        return self._is_serving_images and not self._is_pd
 
     def serves_logprobs(self) -> bool:
-        """No: SamplingParams is sent no log-probability setting and a rank reads only token ids from RequestOutput."""
-        return False
+        """Whether every rank's sampler returns the top_logprobs the protocols accept, up to TOP_LOGPROBS_MAX.
+
+        True until the ranks report: a starting engine answers 503, as it does to text.
+        """
+        return self._min_top_logprobs is None or self._min_top_logprobs >= self.TOP_LOGPROBS_MAX
 
     async def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
         """Run one request on the least loaded rank and stream its tokens.
@@ -253,9 +319,13 @@ class DeepInferBackend(InferenceBackend):
         """
         if not self.is_ready():
             raise BackendError(self._failure or "the engine is starting")
-        if request.list_images and not self._is_serving_images:
+        if request.list_images and not self.serves_images():
             # the service refuses image requests before this, as serves_images() says
             raise BackendError("images are not served by this deployment")
+        num_placeholders = request.list_token_ids.count(self.IMAGE_TOKEN_ID) if request.list_images else 0
+        if num_placeholders != len(request.list_images):
+            # the engine gives the n-th placeholder the n-th image; any other count would shift them
+            raise BackendError(f"the prompt has {num_placeholders} image placeholders for {len(request.list_images)} images")
         stream = self._run(
             request=request,
             map_sampling=self._sampling_arguments(request),
@@ -277,6 +347,8 @@ class DeepInferBackend(InferenceBackend):
         loop = asyncio.get_running_loop()
         events: asyncio.Queue[TokenEvent] = asyncio.Queue()
         prompt_rank = None
+        options = request.inference_options
+        is_logprobs = options is not None and bool(options.logprobs)
         with self._lock:
             # checked under the lock the failure sweep takes, so a request is either refused here or ended by it
             if self._failure is not None:
@@ -287,11 +359,28 @@ class DeepInferBackend(InferenceBackend):
                 prompt_rank = min(range(self._prompt_dp_size), key=lambda rank: self._list_prefill_load[rank])
                 self._list_prefill_load[prompt_rank] += 1
             self._map_streams[request.request_id] = (loop, events, dp_rank)
+        completion_inbox = None if prompt_rank is None else self._list_inboxes[self._completion_inbox_offset + dp_rank]
         list_abort_inboxes = (
-            [self._list_inboxes[prompt_rank], self._list_inboxes[self._completion_inbox_offset + dp_rank]]
+            [self._list_inboxes[prompt_rank], completion_inbox]
             if prompt_rank is not None
             else [self._list_inboxes[dp_rank]]
         )
+        # under P/D the first token's log probabilities come from the prompt rank, the token from the completion rank
+        join = HandoffLogprobsJoin() if is_logprobs and prompt_rank is not None else None
+
+        async def next_event() -> TokenEvent | PrefillEvent:
+            timeout = self.HANDOFF_LOGPROBS_TIMEOUT_SECONDS if join is not None and join.is_holding() else None
+            try:
+                return await asyncio.wait_for(events.get(), timeout)
+            except TimeoutError as error:
+                raise BackendError("the prompt rank's log probabilities of the first token did not arrive") from error
+
+        def ready(list_batch: list) -> list:
+            """The batch's events in order, admitted tokens with their log probabilities once both arrived."""
+            if join is None:
+                return list_batch
+            return [item for event in list_batch for item in (join.push(event) if isinstance(event, TokenEvent) else [event])]
+
         is_prefilling = prompt_rank is not None
         is_finished = False
         dispatch_time = time.monotonic()
@@ -299,7 +388,11 @@ class DeepInferBackend(InferenceBackend):
         num_tokens = 0
         finish_reason = "aborted"
         cached_tokens = 0
+        engine_prompt_tokens = None
         try:
+            if completion_inbox is not None and is_logprobs:
+                # before the add, so the completion rank knows by the time it admits the request
+                completion_inbox.put(LogprobsCommand(request_id=request.request_id, is_wanted=True))
             self._list_inboxes[dp_rank if prompt_rank is None else prompt_rank].put(
                 AddCommand(
                     request_id=request.request_id,
@@ -310,9 +403,10 @@ class DeepInferBackend(InferenceBackend):
                     use_decode_writeback=request.is_answer_kept,
                     list_image_bytes=tuple(image.data for image in request.list_images),
                     list_image_sizes=tuple((image.width, image.height) for image in request.list_images),
+                    is_logprobs=is_logprobs,
                 )
             )
-            event = await events.get()
+            event = await next_event()
             if isinstance(event, PrefillEvent):
                 cached_tokens = event.cached_tokens
             yield InferenceChunk.ready(
@@ -329,7 +423,8 @@ class DeepInferBackend(InferenceBackend):
                 while not events.empty():
                     list_batch.append(events.get_nowait())
                 list_token_ids = []
-                for event in list_batch:
+                list_logprobs = []
+                for event in ready(list_batch):
                     if isinstance(event, PrefillEvent):
                         continue
                     if is_prefilling:
@@ -338,23 +433,39 @@ class DeepInferBackend(InferenceBackend):
                             self._list_prefill_load[prompt_rank] -= 1
                     if first_token_seconds is None:
                         first_token_seconds = time.monotonic() - dispatch_time
+                    if engine_prompt_tokens is None and event.prompt_len > 0:
+                        engine_prompt_tokens = event.prompt_len
                     num_tokens += 1
+                    if event.is_finished and (
+                        event.finish_reason in self.SET_FAILED_REASONS or event.finish_reason == self.RANK_FAILED_REASON
+                    ):
+                        # the token of a failed end is no output: an ignored request reports its prompt's last token
+                        is_finished = True
+                        break
                     is_eos = event.is_finished and event.token_id == self._eos_token_id
                     if event.token_id is not None and event.token_id >= 0 and not is_eos:
                         list_token_ids.append(event.token_id)
+                        if is_logprobs:
+                            list_logprobs.append(self._token_logprob(event))
                     if event.is_finished:
                         is_finished = True
                         break
-                if list_token_ids:
+                if is_logprobs:
+                    # one token a chunk: the service splits a stream's chunks per token, and a chunk's log
+                    # probabilities cannot be read back from it to split them too
+                    for token_id, logprob in zip(list_token_ids, list_logprobs):
+                        yield InferenceChunk.tokens([token_id], logprobs=[logprob])
+                elif list_token_ids:
                     yield InferenceChunk.tokens(list_token_ids)
                 if is_finished:
                     break
-                event = await events.get()
+                event = await next_event()
             finish_reason = event.finish_reason
             if event.finish_reason == self.RANK_FAILED_REASON:
                 raise BackendError(self._failure or "an engine rank failed")
             if event.finish_reason in self.SET_FAILED_REASONS:
-                raise BackendError(f"the engine ended the request: {event.finish_reason}")
+                detail = f": {event.detail}" if event.detail else ""
+                raise BackendError(f"the engine ended the request: {event.finish_reason}{detail}")
             is_length = event.finish_reason in self.SET_LENGTH_REASONS
             yield InferenceChunk.finish(
                 finish_reason=InferenceFinishReason.Length if is_length else InferenceFinishReason.Stop,
@@ -363,6 +474,8 @@ class DeepInferBackend(InferenceBackend):
             if not is_finished:
                 for inbox in list_abort_inboxes:
                     inbox.put(AbortCommand(request_id=request.request_id))
+            if completion_inbox is not None and is_logprobs:
+                completion_inbox.put(LogprobsCommand(request_id=request.request_id, is_wanted=False))
             with self._lock:
                 self._map_streams.pop(request.request_id, None)
                 self._list_load[dp_rank] -= 1
@@ -375,6 +488,10 @@ class DeepInferBackend(InferenceBackend):
                         "dp_rank": dp_rank,
                         "prompt_rank": prompt_rank,
                         "prompt_tokens": request.prompt_tokens,
+                        # the prompt length the engine counted after expanding image placeholders; equal unless they differ
+                        "engine_prompt_tokens": engine_prompt_tokens,
+                        "images": len(request.list_images),
+                        "logprobs": is_logprobs,
                         "cached_tokens": cached_tokens,
                         "first_token_seconds": first_token_seconds,
                         "seconds": round(time.monotonic() - dispatch_time, 4),
@@ -383,6 +500,17 @@ class DeepInferBackend(InferenceBackend):
                     }
                 )
             )
+
+    @staticmethod
+    def _token_logprob(event: TokenEvent) -> tuple[float, list[tuple[int, float]]]:
+        """A token's (logprob, top alternatives), as InferenceChunk.tokens takes them.
+
+        Raises:
+            BackendError: the request asked for log probabilities and the rank sent none for this token
+        """
+        if event.logprob is None or event.list_top_logprobs is None:
+            raise BackendError(f"no log probabilities for token {event.token_id}")
+        return event.logprob, [(int(token_id), float(logprob)) for token_id, logprob in event.list_top_logprobs]
 
     def _warm_up(self) -> None:
         """Run the warm-up once every rank is up; the backend reports ready when it ends, failed or not."""
@@ -433,7 +561,7 @@ class DeepInferBackend(InferenceBackend):
         logging.getLogger(self.LOGGER_NAME).info(
             json.dumps({"warmup": "decode", "batch": self._warmup.decode_batch, "seconds": round(time.monotonic() - phase_start, 2)})
         )
-        if self._is_serving_images:
+        if self.serves_images():
             phase_start = time.monotonic()
             for side in self.WARMUP_IMAGE_SIDES:
                 await asyncio.gather(*(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)))
@@ -584,6 +712,9 @@ class DeepInferBackend(InferenceBackend):
         }
         if options.seed is not None:
             map_sampling["seq_seed"] = options.seed
+        if options.logprobs:
+            # SamplingParams ignores `logprobs`: the token's own log probability always comes back; this is the alternatives
+            map_sampling["top_logprobs"] = options.top_logprobs or 0
         constraint = request.resolve_output_constraint()
         if constraint is not None and constraint.kind in self.MAP_SCHEMA_TYPES:
             map_so_args = {
@@ -613,6 +744,8 @@ class DeepInferBackend(InferenceBackend):
             if isinstance(message, RankStatus):
                 if message.state == EngineRank.STATE_READY:
                     self._set_ready_ranks.add((message.pd_role, message.dp_rank))
+                    if self._min_top_logprobs is None or message.max_top_logprobs < self._min_top_logprobs:
+                        self._min_top_logprobs = message.max_top_logprobs
                 else:
                     self._fail_in_flight(f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}")
                 if len(self._set_ready_ranks) == self._num_ranks:
