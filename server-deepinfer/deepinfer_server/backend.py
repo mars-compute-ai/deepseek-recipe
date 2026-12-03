@@ -5,6 +5,7 @@ from deepseek_recipe import ImageInfo
 from deepseek_recipe import InferenceChunk
 from deepseek_recipe import InferenceFinishReason
 from deepseek_recipe import InferenceOptions
+from deepseek_recipe import OutputConstraint
 from deepseek_recipe import PromptUsage
 from deepseek_recipe import Tokenizer
 
@@ -25,6 +26,8 @@ class GenerationRequest:
             (outside thinking mode, or with tools, where earlier reasoning stays); only then is
             the answer worth writing back to the prefix cache
         system_fingerprint: the serving setup's fingerprint, sent with the answer's first chunk
+        output_constraint: the constraint to decode under when the protocol conversion sets none
+            (Messages `output_config.format`); `inference_options.output_constraint` otherwise
     """
 
     request_id: str
@@ -36,6 +39,11 @@ class GenerationRequest:
     inference_options: InferenceOptions
     is_answer_kept: bool = True
     system_fingerprint: str | None = None
+    output_constraint: OutputConstraint | None = None
+
+    def resolve_output_constraint(self) -> OutputConstraint | None:
+        """The constraint the backend decodes under: the conversion's, else the one the service adds."""
+        return self.inference_options.output_constraint or self.output_constraint
 
 
 class InferenceBackend:

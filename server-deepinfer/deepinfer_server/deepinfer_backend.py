@@ -569,7 +569,7 @@ class DeepInferBackend(InferenceBackend):
         }
         if options.seed is not None:
             map_sampling["seq_seed"] = options.seed
-        constraint = options.output_constraint
+        constraint = request.resolve_output_constraint()
         if constraint is not None and constraint.kind in self.MAP_SCHEMA_TYPES:
             map_so_args = {
                 "schema_type": self.MAP_SCHEMA_TYPES[constraint.kind],
