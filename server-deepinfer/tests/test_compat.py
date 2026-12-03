@@ -1,0 +1,207 @@
+"""The customer compatibility cases of 2.3, 2.4, 2.6 and 2.7 that the service decides, on the mock backend."""
+
+import json
+import types
+import pytest
+from deepinfer_server.backend import GenerationRequest
+from deepinfer_server.backend import MockBackend
+from deepinfer_server.deepinfer_backend import DeepInferBackend
+from test_guards import MAP_PATHS
+from test_guards import MODEL
+from test_guards import TOKENIZER
+from test_guards import make_client
+
+TOOLS_RESPONSES = [
+    {
+        "type": "function",
+        "name": "get_time",
+        "description": "The local time of a city",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    }
+]
+TOOLS_MESSAGES = [
+    {
+        "name": "get_time",
+        "description": "The local time of a city",
+        "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+    }
+]
+SCHEMA = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "age": {"type": "integer"}},
+    "required": ["name", "age"],
+    "additionalProperties": False,
+}
+
+
+class SpyBackend(MockBackend):
+    """The mock, keeping the requests it is handed."""
+
+    def __init__(self) -> None:
+        super().__init__(tokenizer=TOKENIZER, token_interval_seconds=0.0)
+        self.list_requests: list[GenerationRequest] = []
+
+    async def generate(self, request: GenerationRequest):
+        self.list_requests.append(request)
+        async for chunk in super().generate(request):
+            yield chunk
+
+
+@pytest.fixture
+def spy() -> SpyBackend:
+    return SpyBackend()
+
+
+def post(backend, protocol: str, map_body: dict):
+    return make_client(backend).post(MAP_PATHS[protocol], json={"model": MODEL, **map_body})
+
+
+def messages_body(**map_extra) -> dict:
+    return {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}], **map_extra}
+
+
+def anthropic_error(response) -> dict:
+    document = response.json()
+    assert document["type"] == "error", document
+    return document["error"]
+
+
+# ---- Responses: thinking is switched by reasoning.effort; `thinking` is no Responses field
+
+
+def test_responses_effort_none_turns_thinking_off(spy: SpyBackend) -> None:
+    """compat 2.3-responses-thinking-disabled: the Responses API's own switch works."""
+    response = post(spy, "responses", {"input": "hi", "reasoning": {"effort": "none"}})
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].starts_in_reasoning is False
+    assert not [item for item in response.json()["output"] if item["type"] == "reasoning"]
+
+
+def test_responses_thinking_field_is_ignored_as_unknown(spy: SpyBackend) -> None:
+    """`thinking` is a Chat/Messages field; on Responses it is an unknown field, so the default (thinking on) holds.
+    The compat run of 09:08Z sent it to Responses, which is why its non-thinking Responses cases ran with thinking."""
+    response = post(spy, "responses", {"input": "hi", "thinking": {"type": "disabled"}})
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].starts_in_reasoning is True
+
+
+@pytest.mark.parametrize("tool_choice", [{"type": "function", "name": "get_time"}, "required"], ids=["named", "required"])
+def test_responses_forced_tool_choice_outside_thinking(spy: SpyBackend, tool_choice) -> None:
+    """compat 2.7-responses-choice-named/required: served when thinking is off."""
+    body = {"input": "What time is it in Tokyo?", "reasoning": {"effort": "none"}, "tools": TOOLS_RESPONSES,
+            "tool_choice": tool_choice}
+    response = post(spy, "responses", body)
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].inference_options.output_constraint.kind in ("tool_call", "tool_call_required")
+
+
+# ---- Messages: the Anthropic temperature range
+
+
+@pytest.mark.parametrize("temperature", [1.5, 1.01, 2])
+def test_messages_temperature_above_one_is_refused(spy: SpyBackend, temperature) -> None:
+    """compat 2.4-messages-temperature-out-of-range."""
+    response = post(spy, "messages", messages_body(temperature=temperature, thinking={"type": "disabled"}))
+    assert response.status_code == 400, response.text
+    assert "[0, 1]" in anthropic_error(response)["message"]
+    assert not spy.list_requests
+
+
+@pytest.mark.parametrize("temperature", [0, 0.7, 1, 1.0])
+def test_messages_temperature_in_range_is_served(spy: SpyBackend, temperature) -> None:
+    response = post(spy, "messages", messages_body(temperature=temperature, thinking={"type": "disabled"}))
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].inference_options.temperature == pytest.approx(temperature)
+
+
+def test_messages_temperature_text_in_a_message_parses_nothing_wrong(spy: SpyBackend) -> None:
+    """The cheap marker check may fire on message text; only the top-level field counts."""
+    body = {"max_tokens": 64, "messages": [{"role": "user", "content": 'set "temperature": 5 please'}]}
+    assert post(spy, "messages", body).status_code == 200
+
+
+# ---- Messages: output_config.format
+
+
+def test_messages_invalid_schema_is_refused(spy: SpyBackend) -> None:
+    """compat 2.6-messages-invalid-schema: the same check and message as a Chat json_schema."""
+    bad = {"type": "objekt", "properties": 5}
+    response = post(spy, "messages", messages_body(output_config={"format": {"type": "json_schema", "schema": bad}}))
+    assert response.status_code == 400, response.text
+    assert "Invalid json schema" in anthropic_error(response)["message"]
+    chat = post(spy, "chat_completions", {"messages": [{"role": "user", "content": "json"}],
+                                          "response_format": {"type": "json_schema", "json_schema": {"name": "o", "schema": bad}}})
+    assert chat.status_code == 400
+    assert anthropic_error(response)["message"] == chat.json()["error"]["message"]
+    assert not spy.list_requests
+
+
+def test_messages_unsupported_format_type_is_refused(spy: SpyBackend) -> None:
+    response = post(spy, "messages", messages_body(output_config={"format": {"type": "xml"}}))
+    assert response.status_code == 400, response.text
+    assert "json_schema" in anthropic_error(response)["message"]
+
+
+@pytest.mark.parametrize("thinking", ["disabled", "enabled"])
+def test_messages_schema_becomes_the_output_constraint(spy: SpyBackend, thinking: str) -> None:
+    """A valid output_config.format is decoded under, as a Chat json_schema is, with thinking on or off."""
+    map_thinking = {"type": thinking} if thinking == "disabled" else {"type": "enabled", "budget_tokens": 1024}
+    body = messages_body(output_config={"format": {"type": "json_schema", "schema": SCHEMA}}, thinking=map_thinking)
+    response = post(spy, "messages", body)
+    assert response.status_code == 200, response.text
+    request = spy.list_requests[-1]
+    assert request.inference_options.output_constraint is None
+    constraint = request.resolve_output_constraint()
+    assert constraint.kind == "json"
+    assert json.loads(constraint.schema)["required"] == ["name", "age"]
+
+
+def test_messages_effort_and_format_together(spy: SpyBackend) -> None:
+    body = messages_body(output_config={"effort": "none", "format": {"type": "json_schema", "schema": SCHEMA}})
+    response = post(spy, "messages", body)
+    assert response.status_code == 200, response.text
+    request = spy.list_requests[-1]
+    assert request.starts_in_reasoning is False
+    assert request.resolve_output_constraint().kind == "json"
+
+
+def test_messages_tool_constraint_wins_over_format(spy: SpyBackend) -> None:
+    """With tools in play the tool-call constraint stays, as in Chat."""
+    body = messages_body(output_config={"format": {"type": "json_schema", "schema": SCHEMA}}, tools=TOOLS_MESSAGES,
+                         tool_choice={"type": "any"}, thinking={"type": "disabled"})
+    response = post(spy, "messages", body)
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].resolve_output_constraint().kind.startswith("tool_call")
+
+
+def test_messages_format_reaches_deepinfer_sampling() -> None:
+    """The DeepInfer backend hands the added constraint to the engine's structured output, after the thinking block."""
+    spy = SpyBackend()
+    body = messages_body(output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
+    assert post(spy, "messages", body).status_code == 200
+    stand_in = types.SimpleNamespace(**{name: getattr(DeepInferBackend, name) for name in
+                                        ("TEMPERATURE_DEFAULT", "TOP_P_DEFAULT", "MAP_SCHEMA_TYPES", "SCHEMA_ANY_JSON")},
+                                     _list_thinking_end_ids=[2])
+    map_sampling = DeepInferBackend._sampling_arguments(stand_in, spy.list_requests[-1])
+    assert map_sampling["so_args"]["schema_type"] == "json"
+    assert json.loads(map_sampling["so_args"]["schema"])["required"] == ["name", "age"]
+    assert map_sampling["so_args"]["trigger_token_ids"] == [2]
+
+
+# ---- Chat: logit_bias
+
+
+@pytest.mark.parametrize("bias", [{"1383": -100}, {"1383": 500}], ids=["minus_100", "500"])
+def test_chat_logit_bias_is_refused_not_ignored(spy: SpyBackend, bias) -> None:
+    """compat 2.4-chat-logit-bias: DeepInfer applies no token biases, so the request is refused, naming the field."""
+    response = post(spy, "chat_completions", {"messages": [{"role": "user", "content": "hi"}], "logit_bias": bias})
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["param"] == "logit_bias"
+    assert not spy.list_requests
+
+
+@pytest.mark.parametrize("bias", [{}, None], ids=["empty", "null"])
+def test_chat_empty_logit_bias_is_served(spy: SpyBackend, bias) -> None:
+    response = post(spy, "chat_completions", {"messages": [{"role": "user", "content": "hi"}], "logit_bias": bias})
+    assert response.status_code == 200, response.text

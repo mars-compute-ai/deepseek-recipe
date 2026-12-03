@@ -23,6 +23,7 @@ from deepseek_recipe import MessagesRequest
 from deepseek_recipe import MessagesResponse
 from deepseek_recipe import ModelVersion
 from deepseek_recipe import OpenCvImagePreprocessor
+from deepseek_recipe import OutputConstraint
 from deepseek_recipe import ReasoningContentBehavior
 from deepseek_recipe import ReqwestImageFetcher
 from deepseek_recipe import ResponsesRequest
@@ -272,6 +273,10 @@ class Service:
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
     LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
+    LOGIT_BIAS_NOT_SERVED_MESSAGE = "logit_bias is not supported by this deployment, which applies no token biases."
+    # the Anthropic Messages API takes temperature in [0, 1]; the recipe's shared check is the OpenAI range [0, 2]
+    MESSAGES_TEMPERATURE_MESSAGE = "Invalid temperature value, the valid range of temperature is [0, 1]"
+    MESSAGES_FORMAT_TYPE_MESSAGE = "Invalid output_config.format type, the supported type is json_schema"
     MAP_REASONING_CONTENT_BEHAVIORS = {
         "fill_empty": ReasoningContentBehavior.FillEmpty,
         "reject": ReasoningContentBehavior.Reject,
@@ -512,10 +517,12 @@ class Service:
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
             raise ServiceError(str(error), self.STATUS_BAD_REQUEST, "invalid_request_error") from error
         model = protocol_request.model
+        map_body = self._fields_checked_here(protocol, body)
         converted = protocol_request.convert(
             self._options if protocol.name == "chat_completions" else self._options_filled
         )
         options = converted.inference_options
+        output_constraint = self._messages_output_constraint(protocol, map_body, model)
         if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
             param = "logprobs" if options.top_logprobs is None else "top_logprobs"
             raise ServiceError(
@@ -564,6 +571,7 @@ class Service:
                 inference_options=converted.inference_options,
                 is_answer_kept=not conversation.thinking_mode or has_tool_prompt,
                 system_fingerprint=self._system_fingerprint,
+                output_constraint=output_constraint,
             ),
         )
 
@@ -607,6 +615,63 @@ class Service:
             with CancelScope(shield=True):
                 await inference.aclose()
             processor.close()
+
+    @classmethod
+    def _fields_checked_here(cls, protocol: Protocol, body: bytes) -> dict:
+        """Check the request fields the recipe's conversion lets through, and return the body when one is present.
+
+        - Chat `logit_bias`: the recipe drops it and DeepInfer has no logit bias, so a non-empty one is refused
+          rather than ignored, as log probabilities are.
+        - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
+        - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` applies it.
+        The body is parsed only when it names one of these fields, so most requests pay nothing.
+        """
+        if protocol.name == "chat_completions":
+            list_markers = [b'"logit_bias"']
+        elif protocol.name == "messages":
+            list_markers = [b'"temperature"', b'"output_config"']
+        else:
+            return {}
+        if not any(marker in body for marker in list_markers):
+            return {}
+        map_body = json.loads(body)
+        if not isinstance(map_body, dict):
+            return {}
+        if protocol.name == "chat_completions" and map_body.get("logit_bias"):
+            raise ServiceError(
+                cls.LOGIT_BIAS_NOT_SERVED_MESSAGE, cls.STATUS_BAD_REQUEST, "invalid_request_error", param="logit_bias"
+            )
+        if protocol.name == "messages":
+            temperature = map_body.get("temperature")
+            if isinstance(temperature, (int, float)) and not isinstance(temperature, bool) and temperature > 1:
+                raise ServiceError(cls.MESSAGES_TEMPERATURE_MESSAGE, cls.STATUS_BAD_REQUEST, "invalid_request_error")
+        return map_body
+
+    def _messages_output_constraint(self, protocol: Protocol, map_body: dict, model: str) -> OutputConstraint | None:
+        """The output constraint of a Messages `output_config.format`, or None.
+
+        The schema goes through the recipe's own check and normalization for a Chat `json_schema` response format
+        (same Rust code), so a schema Chat refuses is refused here with the same message, and a valid one is
+        decoded under the same constraint. Where tools set a constraint of their own, that one is kept, as in Chat.
+        """
+        if protocol.name != "messages":
+            return None
+        output_config = map_body.get("output_config")
+        output_format = output_config.get("format") if isinstance(output_config, dict) else None
+        if output_format is None:
+            return None
+        if not isinstance(output_format, dict) or output_format.get("type") != "json_schema":
+            raise ServiceError(self.MESSAGES_FORMAT_TYPE_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
+        map_chat = {
+            "model": model,
+            "messages": [{"role": "user", "content": "json"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "output", "schema": output_format.get("schema")},
+            },
+        }
+        # a refused schema raises the recipe's ConversionError, which the caller answers in Anthropic's envelope
+        return ChatCompletionRequest(map_chat).convert(self._options).inference_options.output_constraint
 
     @staticmethod
     def _push(processor: StreamProcessor, chunk: InferenceChunk, is_stream: bool) -> list:
