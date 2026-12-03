@@ -97,6 +97,12 @@ def main() -> None:
         help="prompt lengths the deepinfer backend prefills on every prompt rank before /health reports ok",
     )
     parser.add_argument("--warmup-decode-batch", type=int, help="requests per decode rank of the warm-up's decode wave; --max-num-seqs by default")
+    parser.add_argument(
+        "--serve-images",
+        action=argparse.BooleanOptionalAction,
+        default=os.environ.get("DEEPINFER_SERVER_SERVE_IMAGES") == "1",
+        help="send image inputs to the prompt ranks' vision encoder (default: DEEPINFER_SERVER_SERVE_IMAGES=1); off, image requests get a 400",
+    )
     parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
     parser.add_argument(
@@ -160,6 +166,7 @@ def main() -> None:
             "context_limit": args.context_limit,
             "model_context_window": MODEL_CONTEXT_WINDOW,
             "reasoning_content_behavior": args.reasoning_content_behavior,
+            "serves_images": args.serve_images if args.backend == "deepinfer" else True,
             "max_running_requests": args.max_num_seqs * args.dp_size if args.backend == "deepinfer" else None,
             "layout": (f"{args.prompt_dp_size or args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
             "prefix_cache": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1",
@@ -182,6 +189,7 @@ def main() -> None:
             list_thinking_end_ids=tokenizer.encode("</think>"),
             is_pd=args.pd,
             prompt_dp_size=args.prompt_dp_size,
+            is_serving_images=args.serve_images,
             warmup=None
             if args.skip_warmup
             else WarmupConfig(

@@ -378,6 +378,8 @@ def test_backend_capabilities() -> None:
     assert backend.serves_logprobs() is False
     assert mock_backend().serves_images() is True
     assert mock_backend().serves_logprobs() is False
+    serving = DeepInferBackend(config, eos_token_id=1, list_thinking_end_ids=[2], is_serving_images=True)
+    assert serving.serves_images() is True, "--serve-images sends images to the prompt ranks"
 
 
 # 3. logprobs and top_logprobs are refused, naming the parameter, while the backend returns none
@@ -644,3 +646,26 @@ def test_messages_count_tokens_needs_the_key() -> None:
     body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}]}
     assert client.post("/v1/messages/count_tokens", json=body).status_code == 401
     assert client.post("/v1/messages/count_tokens", json=body, headers={"x-api-key": "secret"}).status_code == 200
+
+# video and audio content parts are refused with a fixed text in each protocol's error shape
+
+
+@pytest.mark.parametrize(
+    "protocol,path,body",
+    [
+        ("chat_completions", "/v1/chat/completions", {"model": MODEL, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": "hi"}, {"type": "video_url", "video_url": {"url": "https://example.com/v.mp4"}}]}]}),
+        ("chat_completions", "/v1/chat/completions", {"model": MODEL, "messages": [{"role": "user", "content": [
+            {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}}]}]}),
+        ("responses", "/v1/responses", {"model": MODEL, "input": [{"role": "user", "content": [
+            {"type": "input_video", "video_url": "https://example.com/v.mp4"}]}]}),
+        ("messages", "/v1/messages", {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": [
+            {"type": "video", "source": {"type": "url", "url": "https://example.com/v.mp4"}}]}]}),
+    ],
+)
+def test_video_and_audio_are_refused(protocol: str, path: str, body: dict) -> None:
+    response = make_client(mock_backend()).post(path, json=body)
+    assert response.status_code == 400
+    error = error_of(protocol, response)
+    assert error["type"] == "invalid_request_error"
+    assert error["message"] == service_module.Service.MEDIA_NOT_SERVED_MESSAGE
