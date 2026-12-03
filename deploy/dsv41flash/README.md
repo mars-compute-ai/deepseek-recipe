@@ -1,0 +1,60 @@
+# DeepSeek-V4.1-Flash-1017 image
+
+The build files of the DeepInfer serving image for DeepSeek-V4.1-Flash-1017 on one 8-GPU node, shared by the
+B300 and B200 deployments. `common.env` holds every variable both bake, `b300.env` and `b200.env` what only
+one sets, and `render.py` writes a node's Dockerfile from `Dockerfile.in` with that node's paths.
+
+## Build
+
+Render the Dockerfile with the paths the node's checkouts and environments live at; the image keeps them at
+the same paths:
+
+```sh
+python render.py --hardware b300 \
+    --env-prefix /path/to/envs/deepinfer \
+    --mooncake-prefix /path/to/envs/mooncake-cuda13 \
+    --deepinfer-root /path/to/deepinfer \
+    --recipe-root /path/to/deepseek-recipe \
+    --model-dir /path/to/DeepSeek-V4.1-Flash-1017 \
+    --key-file /path/to/secrets/engine_api_key \
+    --deployment deepinfer-<commit>+recipe-<commit> \
+    --out context/Dockerfile
+```
+
+Each node assembles the build context itself:
+
+- `Dockerfile` (rendered), `entrypoint.sh` and `shm_guard.py` at the top;
+- under `root/`, at their node paths: the conda env (`--env-prefix`), the Mooncake build (`--mooncake-prefix`),
+  the DeepInfer checkout with its in-place build, `deepinfer/_so` a real directory, not a symlink
+  (`--deepinfer-root`), and the recipe's `server-deepinfer/` and `static/tokenizers/` (`--recipe-root`);
+- no `.git`, no bytecode caches, and nothing of gwatch: the package, its wheel and its skills never go into
+  an image, and the build fails when the env can import gwatch.
+
+Then `docker build` the context. The weights and the API key stay out of the image and are mounted at run time.
+
+## Run
+
+`docker run` adds only the GPUs, the two read-only mounts, the options DeepEP and NVSHMEM need, and at most the
+layout profile; every other setting is an ENV of the image. Stop whatever holds ports 8100, 50151, 8180, 9103
+and 50152 on the node first.
+
+```sh
+docker run -d --name dsv41flash --gpus all --network host --ipc host --privileged --ulimit memlock=-1 \
+    -v /path/to/DeepSeek-V4.1-Flash-1017:/path/to/DeepSeek-V4.1-Flash-1017:ro \
+    -v /path/to/secrets:/path/to/secrets:ro \
+    <image>
+```
+
+The default layout is 3P+5D; `-e DEEPINFER_SERVER_LAYOUT=p2d6` switches to 2P+6D:
+
+```sh
+docker run -d --name dsv41flash --gpus all --network host --ipc host --privileged --ulimit memlock=-1 \
+    -e DEEPINFER_SERVER_LAYOUT=p2d6 \
+    -v /path/to/DeepSeek-V4.1-Flash-1017:/path/to/DeepSeek-V4.1-Flash-1017:ro \
+    -v /path/to/secrets:/path/to/secrets:ro \
+    <image>
+```
+
+The service is ready when `curl http://127.0.0.1:8100/health` returns 200. Stop it with
+`docker stop -t 30 dsv41flash`: the entrypoint then stops the server and Mooncake and unlinks the `/dev/shm`
+names they left, which takes longer than the default 10 s. `docker kill` and `docker rm -f` skip that cleanup.
