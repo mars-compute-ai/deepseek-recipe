@@ -4,6 +4,7 @@ keep-alive frames, the reasoning-content option and the start-up context facts.
 Run from server-deepinfer/ with `PYTHONPATH=. python -m pytest tests`.
 """
 
+import asyncio
 import base64
 import http.server
 import json
@@ -24,6 +25,7 @@ from deepseek_recipe import Tokenizer
 from fastapi.testclient import TestClient
 from deepinfer_server import deepinfer_backend
 from deepinfer_server import service as service_module
+from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import MockBackend
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.engine_rank import AddCommand
@@ -669,3 +671,37 @@ def test_video_and_audio_are_refused(protocol: str, path: str, body: dict) -> No
     error = error_of(protocol, response)
     assert error["type"] == "invalid_request_error"
     assert error["message"] == service_module.Service.MEDIA_NOT_SERVED_MESSAGE
+
+
+# 9. Batching: the tokens of one engine step reach the protocol in one chunk, and usage is read from merged frames
+
+
+def test_tokens_of_one_step_arrive_in_one_chunk(stand_in_deepinfer: DeepInferBackend) -> None:
+    async def collect() -> list:
+        request = GenerationRequest(
+            request_id="batch-test",
+            list_token_ids=[5, 6, 7],
+            list_images=[],
+            prompt_tokens=3,
+            max_tokens=4,
+            starts_in_reasoning=False,
+            inference_options=None,
+        )
+        stream = stand_in_deepinfer._run(request=request, map_sampling={"max_tokens": 4}, use_prefix_cache=False)
+        return [chunk async for chunk in stream]
+
+    list_chunks = asyncio.run(collect())
+    list_kinds = [chunk.kind for chunk in list_chunks]
+    assert list_kinds == ["ready", "tokens", "finish"], list_kinds
+    assert list_chunks[1].token_ids == [7, 7, 7, 7]
+
+
+def test_usage_is_read_from_merged_sse_frames() -> None:
+    frames = [
+        'data: {"choices": [{"delta": {"content": "a"}}]}\n\ndata: {"choices": [], "usage": {"prompt_tokens": 3}}\n\n',
+        "data: [DONE]\n\n",
+    ]
+    assert Service._extract_usage_of_frames(frames) == {"prompt_tokens": 3}
+    anthropic = 'event: message_delta\ndata: {"type": "message_delta", "usage": {"output_tokens": 9}}\n\nevent: message_stop\ndata: {"type": "message_stop"}\n\n'
+    assert Service._extract_usage_of_frames([anthropic]) == {"output_tokens": 9}
+    assert Service._extract_usage_of_frames(['{"usage": {"total_tokens": 4}}']) == {"total_tokens": 4}
