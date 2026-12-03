@@ -1,0 +1,69 @@
+# DeepSeek-V4.1-Flash-1017 on DeepInfer, @HARDWARE@. Default layout 3P+5D (prompt EP3DP3 on GPUs 0-2, completion
+# EP5DP5 on GPUs 3-7); DEEPINFER_SERVER_LAYOUT=p2d6 switches to 2P+6D (EP2DP2 on GPUs 0-1, EP6DP6 on GPUs 2-7).
+# Written by render.py from Dockerfile.in, common.env and @HARDWARE_ENV@; edit those, not this file.
+# Every variable of the launch is an ENV below. The entrypoint adds the layout's two sizes, the deployment
+# name and the GPU memory share. `docker run` adds only the GPUs, the read-only mounts of the weights and the
+# API key, the options DeepEP and NVSHMEM need and, at most, the layout profile.
+# This is the :prejit image, with the JIT cache directories empty; caches compiled by a run of it go in as one
+# more layer on top. The context holds this file, entrypoint.sh and shm_guard.py, and under root/ the paths
+# below at their node paths, with nothing of gwatch, agent skills, .git or bytecode caches.
+FROM ubuntu:24.04
+
+# git: the server reports the checkouts' commits through `git rev-parse` (no .git in the image, so none)
+# tini: PID 1, reaps the engine ranks and forwards the stop signal, so no `docker run --init`
+# libcurl4t64: the Mooncake binaries and modules link the system libcurl, as on the node
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates tini libcurl4t64 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Where the build context puts each part: the conda env, the Mooncake Transfer Engine build, the DeepInfer
+# checkout with its in-place build, the recipe checkout (server-deepinfer and static/tokenizers); the weights
+# and the API key, mounted at run time; the JIT caches and the logs inside the image
+@PATH_ENV@
+
+COPY root/ /
+
+# The Mooncake binaries and modules find libcudart, libnuma, libibverbs, libmlx5 and libnl through the
+# loader's cache, which on the node holds /usr/local/cuda and the system rdma-core. Here the cache gets
+# the env's own copies (the rdma-core the engine's NCCL already uses), so every process loads one of each.
+RUN mkdir -p /opt/dsv41flash1017/lib \
+    && for name in libcudart.so.13 libnuma.so.1 libibverbs.so.1 libmlx5.so.1 libnl-3.so.200 libnl-route-3.so.200; do \
+        ln -s "$DEEPINFER_SERVER_ENV_PREFIX/lib/$name" /opt/dsv41flash1017/lib/$name; done \
+    && echo /opt/dsv41flash1017/lib > /etc/ld.so.conf.d/dsv41flash1017.conf && ldconfig
+
+ENV PATH=${DEEPINFER_SERVER_ENV_PREFIX}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    CUDA_HOME=${DEEPINFER_SERVER_ENV_PREFIX} \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+# The image must hold nothing of gwatch; every Mooncake binary and module must resolve its libraries
+# (libcuda.so.1 comes with --gpus at run time); the engine's compiled extension must be a real directory
+RUN export PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1 \
+    && python -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('gwatch') is not None)" \
+    && ! pip show gwatch >/dev/null 2>&1 \
+    && test -d "$DEEPINFER_ROOT/deepinfer/_so" \
+    && ! test -L "$DEEPINFER_ROOT/deepinfer/_so" \
+    && cd "$DEEPINFER_SERVER_MOONCAKE_PREFIX/mooncake" \
+    && for f in mooncake_master mooncake_client engine.so _store.cpython-312-x86_64-linux-gnu.so; do \
+        ! ldd $f | grep "not found" | grep -v "libcuda.so.1" || { echo "unresolved libraries in $f"; exit 1; }; done
+
+# The deployment name, common.env, then @HARDWARE_ENV@
+@ENV@
+
+RUN mkdir -p "$DEEPINFER_SERVER_JIT_ROOT/dj" "$DEEPINFER_SERVER_JIT_ROOT/tilelang" "$DEEPINFER_SERVER_JIT_ROOT/triton" \
+    "$DEEPINFER_SERVER_JIT_ROOT/inductor" "$DEEPINFER_SERVER_JIT_ROOT/cute-dsl" "$DEEPINFER_SERVER_JIT_ROOT/tvm-ffi" \
+    "$DEEPINFER_SERVER_JIT_ROOT/cuda" "$DEEPINFER_SERVER_JIT_ROOT/xdg"
+
+COPY entrypoint.sh shm_guard.py /opt/dsv41flash1017/
+WORKDIR ${DEEPINFER_SERVER_RECIPE_ROOT}/server-deepinfer
+RUN bash -n /opt/dsv41flash1017/entrypoint.sh && PYTHONDONTWRITEBYTECODE=1 python -m deepinfer_server --help > /dev/null
+
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/dsv41flash1017/entrypoint.sh"]
+CMD ["python", "-m", "deepinfer_server", "--backend", "deepinfer", \
+     "--deepinfer-root", "@DEEPINFER_ROOT@", \
+     "--model-path", "@MODEL_DIR@", \
+     "--pd", "--pd-transport", "nvlink_intra", "--max-num-seqs", "96", \
+     "--host", "0.0.0.0", "--port", "8100", \
+     "--warmup-prefill-lengths", "4096,16384,32768,65536,100000,160000", \
+     "--api-key-file", "@KEY_FILE@", \
+     "--access-log", "@LOG_DIR@/access.jsonl"]

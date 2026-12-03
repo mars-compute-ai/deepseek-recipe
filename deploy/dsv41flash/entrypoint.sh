@@ -1,0 +1,179 @@
+#!/bin/bash
+# DeepSeek-V4.1-Flash-1017 on DeepInfer, one 8-GPU node: same-node 3P+5D (default) or 2P+6D with the Mooncake
+# prefix cache. The image's ENTRYPOINT, after tini.
+#
+# PID 1 is tini, which reaps the engine ranks and forwards the stop signal here. This script:
+#   1. maps DEEPINFER_SERVER_LAYOUT (p3d5 or p2d6) to the server's two instance sizes and refuses any
+#      other value, and appends the server's GPU memory share from DEEPINFER_SERVER_GPU_MEMORY_UTILIZATION;
+#      refuses to start when the model or the API key is not mounted, a port the service needs is taken
+#      or /dev/shm has under 64 GB free;
+#   2. starts the Mooncake master and the DRAM segment, with the start scripts of the DeepInfer checkout,
+#      and waits for them;
+#   3. runs its arguments, the image's CMD (the server launch), with the layout's --prompt-dp-size,
+#      --dp-size and --deployment and the --gpu-memory-utilization appended, in a process group of their own;
+#   4. on SIGTERM or SIGINT, or when the server, the master or the segment exits, stops the
+#      server's group, then the segment and the master, and unlinks the /dev/shm names this
+#      container's processes held and left behind.
+# Every setting and path is an ENV of the image; `docker run` sets at most DEEPINFER_SERVER_LAYOUT.
+set -uo pipefail
+
+readonly MOONCAKE_SCRIPTS=${DEEPINFER_ROOT:-}/examples/mooncake_prefix_cache
+readonly SHM_GUARD=$(dirname "$(readlink -f "$0")")/shm_guard.py
+readonly LOG_DIR=${DEEPINFER_SERVER_LOG_DIR:-}
+readonly STATE_DIR=/run/dsv41flash
+readonly SHM_MIN_GB=64
+# the server's --port, the Mooncake master's RPC, HTTP metadata and metrics ports, the segment's client port
+readonly LIST_PORTS=(8100 50151 8180 9103 50152)
+# docker stop waits 10 s by default before SIGKILL: the server gets 6 s, the rest takes about 2 s
+readonly SERVER_GRACE_SECONDS=6
+readonly MOONCAKE_GRACE_SECONDS=2
+readonly GPU_MEMORY_UTILIZATION_DEFAULT=0.85
+
+server_pid=
+master_pid=
+segment_pid=
+watch_pid=
+
+log() {
+    echo "[entrypoint $(date -u +%H:%M:%S)] $*"
+}
+
+is_port_open() {
+    (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+stop_group() {
+    # $1 process group, $2 seconds before SIGKILL
+    local pgid=$1 grace=$2
+    [ -n "$pgid" ] || return 0
+    kill -TERM -- "-$pgid" 2>/dev/null || return 0
+    for _ in $(seq $((grace * 5))); do
+        kill -0 -- "-$pgid" 2>/dev/null || return 0
+        sleep 0.2
+    done
+    kill -KILL -- "-$pgid" 2>/dev/null
+}
+
+shutdown() {
+    local rc=$1
+    trap '' TERM INT
+    log "stopping (rc $rc)"
+    # what the ranks hold right now is theirs; record it before they go
+    python "$SHM_GUARD" sample --seen "$STATE_DIR/shm_seen.txt"
+    stop_group "$server_pid" $SERVER_GRACE_SECONDS
+    stop_group "$segment_pid" $MOONCAKE_GRACE_SECONDS
+    stop_group "$master_pid" $MOONCAKE_GRACE_SECONDS
+    [ -n "$watch_pid" ] && kill -KILL "$watch_pid" 2>/dev/null
+    wait 2>/dev/null
+    python "$SHM_GUARD" cleanup --snapshot "$STATE_DIR/shm_before.txt" --seen "$STATE_DIR/shm_seen.txt"
+    log "stopped"
+    exit "$rc"
+}
+
+start_mooncake() {
+    # $1 name, $2 start script; sets <name>_pid. The process leads a group of its own, so its stop
+    # reaches all of it, and stays a child of this shell, so `wait -n` sees it exit.
+    setsid "$MOONCAKE_SCRIPTS/$2" > "$LOG_DIR/mooncake_$1.log" 2>&1 < /dev/null &
+    printf -v "$1_pid" '%s' "$!"
+}
+
+fail_start() {
+    log "$1"
+    for name in master segment; do
+        [ -f "$LOG_DIR/mooncake_$name.log" ] && { echo "--- mooncake_$name.log"; tail -20 "$LOG_DIR/mooncake_$name.log"; }
+    done
+    shutdown 1
+}
+
+if [ $# -eq 0 ]; then
+    log "no command: the image's CMD is the server launch"
+    exit 2
+fi
+for name in DEEPINFER_ROOT DEEPINFER_HF_MODEL_DIR DEEPINFER_SERVER_API_KEY_FILE DEEPINFER_SERVER_LOG_DIR \
+    DEEPINFER_SERVER_DEPLOYMENT MOONCAKE_LOG_DIR MOONCAKE_SEGMENT_SIZE; do
+    if [ -z "${!name:-}" ]; then
+        log "ENV $name is empty; the image sets it (render.py)"
+        exit 2
+    fi
+done
+# the layout profile: one ENV picks the two instance sizes (the CMD names neither), another the memory share
+case "${DEEPINFER_SERVER_LAYOUT:-}" in
+p3d5) list_layout=(--prompt-dp-size 3 --dp-size 5) ;;  # prompt EP3DP3 on GPUs 0-2, completion EP5DP5 on GPUs 3-7
+p2d6) list_layout=(--prompt-dp-size 2 --dp-size 6) ;;  # prompt EP2DP2 on GPUs 0-1, completion EP6DP6 on GPUs 2-7
+*)
+    log "DEEPINFER_SERVER_LAYOUT='${DEEPINFER_SERVER_LAYOUT:-}' is not a layout of this image: use p3d5 (3P+5D, the default) or p2d6 (2P+6D)"
+    exit 2
+    ;;
+esac
+gpu_memory_utilization=${DEEPINFER_SERVER_GPU_MEMORY_UTILIZATION:-$GPU_MEMORY_UTILIZATION_DEFAULT}
+if ! [[ "$gpu_memory_utilization" =~ ^(0?\.[0-9]*[1-9][0-9]*|1(\.0*)?)$ ]]; then
+    log "DEEPINFER_SERVER_GPU_MEMORY_UTILIZATION='$gpu_memory_utilization' is not a share in (0, 1]"
+    exit 2
+fi
+for arg in "$@"; do
+    case "$arg" in
+    --dp-size | --dp-size=* | --prompt-dp-size | --prompt-dp-size=* | --deployment | --deployment=*)
+        log "the command names $arg; the layout comes from DEEPINFER_SERVER_LAYOUT, so leave it out"
+        exit 2
+        ;;
+    --gpu-memory-utilization | --gpu-memory-utilization=*)
+        log "the command names $arg; the share comes from DEEPINFER_SERVER_GPU_MEMORY_UTILIZATION, so leave it out"
+        exit 2
+        ;;
+    esac
+done
+list_appended=("${list_layout[@]}"
+    --deployment "$DEEPINFER_SERVER_DEPLOYMENT-$DEEPINFER_SERVER_LAYOUT"
+    --gpu-memory-utilization "$gpu_memory_utilization")
+for path in "$DEEPINFER_HF_MODEL_DIR" "$DEEPINFER_SERVER_API_KEY_FILE"; do
+    if ! [ -e "$path" ]; then
+        log "$path is missing; mount it read-only at the same path"
+        exit 1
+    fi
+done
+mkdir -p "$LOG_DIR" "$MOONCAKE_LOG_DIR" "$STATE_DIR"
+
+# With --network host the node's own Mooncake or server may hold these ports; the engine would then
+# join that master instead of this container's, so refuse instead.
+for port in "${LIST_PORTS[@]}"; do
+    if is_port_open "$port"; then
+        log "port $port is taken; stop the service holding it (the native server and its Mooncake master and segment) first"
+        exit 1
+    fi
+done
+python "$SHM_GUARD" preflight --min-gb $SHM_MIN_GB || exit 1
+python "$SHM_GUARD" snapshot --out "$STATE_DIR/shm_before.txt"
+: > "$STATE_DIR/shm_seen.txt"
+trap 'shutdown 143' TERM
+trap 'shutdown 130' INT
+
+start_mooncake master start_mooncake_master.sh
+for _ in $(seq 60); do
+    is_port_open 50151 && is_port_open 8180 && break
+    kill -0 "$master_pid" 2>/dev/null || fail_start "the Mooncake master exited at start"
+    sleep 1
+done
+is_port_open 50151 && is_port_open 8180 || fail_start "the Mooncake master did not open ports 50151 and 8180 in 60 s"
+sleep 3
+log "Mooncake master up (pid $master_pid)"
+
+start_mooncake segment start_mooncake_segment.sh
+sleep 5
+kill -0 "$segment_pid" 2>/dev/null || fail_start "the Mooncake segment exited at start"
+log "Mooncake segment of $MOONCAKE_SEGMENT_SIZE up (pid $segment_pid)"
+
+python "$SHM_GUARD" watch --seen "$STATE_DIR/shm_seen.txt" --interval 10 &
+watch_pid=$!
+
+log "layout $DEEPINFER_SERVER_LAYOUT; starting: $* ${list_appended[*]}"
+setsid "$@" "${list_appended[@]}" < /dev/null &
+server_pid=$!
+
+wait -n "$server_pid" "$master_pid" "$segment_pid"
+rc=$?
+for name in server master segment; do
+    pid_var="${name}_pid"
+    kill -0 "${!pid_var}" 2>/dev/null || log "the $name (pid ${!pid_var}) exited"
+done
+[ "$rc" -eq 0 ] && rc=1
+shutdown "$rc"
