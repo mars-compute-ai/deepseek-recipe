@@ -45,6 +45,9 @@ docker run -d --name dsv41flash --gpus all --network host --ipc host --privilege
     <image>
 ```
 
+On a node whose Docker selects GPUs through CDI (`--gpus all` fails with "could not select device driver"), write
+`--device nvidia.com/gpu=all` instead of `--gpus all`.
+
 The default layout is 3P+5D; `-e DEEPINFER_SERVER_LAYOUT=p2d6` switches to 2P+6D:
 
 ```sh
@@ -56,5 +59,6 @@ docker run -d --name dsv41flash --gpus all --network host --ipc host --privilege
 ```
 
 The service is ready when `curl http://127.0.0.1:8100/health` returns 200. Stop it with
-`docker stop -t 30 dsv41flash`: the entrypoint then stops the server and Mooncake and unlinks the `/dev/shm`
-names they left, which takes longer than the default 10 s. `docker kill` and `docker rm -f` skip that cleanup.
+`docker stop -t 60 dsv41flash`: the entrypoint then stops the server and Mooncake and unlinks the `/dev/shm`
+names they left, which takes longer than the default 10 s. The entrypoint itself takes about 9 s; on a B200 with
+confidential computing on, the container then took another 21 s to release GPU memory, so 60 s leaves margin. `docker kill` and `docker rm -f` skip that cleanup.
