@@ -14,7 +14,8 @@
 #   4. on SIGTERM or SIGINT, or when the server, the master or the segment exits, stops the
 #      server's group, then the segment and the master, and unlinks the /dev/shm names this
 #      container's processes held and left behind.
-# Every setting and path is an ENV of the image; `docker run` sets at most DEEPINFER_SERVER_LAYOUT.
+# Every setting and path is an ENV of the image; `docker run` sets at most DEEPINFER_SERVER_LAYOUT, and a host whose
+# RoCE GID the detection below gets wrong may set NCCL_IB_GID_INDEX to a number.
 set -uo pipefail
 
 readonly MOONCAKE_SCRIPTS=${DEEPINFER_ROOT:-}/examples/mooncake_prefix_cache
@@ -36,6 +37,49 @@ watch_pid=
 
 log() {
     echo "[entrypoint $(date -u +%H:%M:%S)] $*"
+}
+
+detect_roce_gid_index() {
+    # Print the RoCE v2 GID index NCCL's IB transport and DeepEP's GIN need, read from the GID tables under $1
+    # (default /sys/class/infiniband). Per Ethernet port: the first RoCE v2 entry with an IPv4-mapped GID
+    # (::ffff:a.b.c.d, spheron-b300: 4); a port without one gives its first RoCE v2 entry that is neither link-local
+    # (fe80::) nor all zero (netpreme-0: 3, a global IPv6 address). The index most ports agree on when they differ.
+    # Prints nothing on a host without RoCE ports (InfiniBand only, or no RDMA NIC), where NCCL's default holds.
+    # Only the index goes to stdout, so the caller can capture it; the log lines go to stderr.
+    local root=${1:-/sys/class/infiniband}
+    local port index gid kind picked fallback
+    local -A map_counts=()
+    for port in "$root"/*/ports/*; do
+        [ "$(cat "$port/link_layer" 2>/dev/null)" = Ethernet ] || continue
+        picked=
+        fallback=
+        for index in $(ls "$port/gids" 2>/dev/null | sort -n); do
+            gid=$(cat "$port/gids/$index" 2>/dev/null) || continue
+            kind=$(cat "$port/gid_attrs/types/$index" 2>/dev/null) || continue
+            [ "$kind" = "RoCE v2" ] || continue
+            if [[ "$gid" == 0000:0000:0000:0000:0000:ffff:* ]]; then
+                picked=$index
+                break
+            fi
+            if [ -z "$fallback" ] && [[ "$gid" != fe80:* ]] && [ "$gid" != 0000:0000:0000:0000:0000:0000:0000:0000 ]; then
+                fallback=$index
+            fi
+        done
+        picked=${picked:-$fallback}
+        [ -n "$picked" ] || continue
+        log "RoCE v2 GID of ${port#"$root"/}: index $picked ($(cat "$port/gids/$picked"))" >&2
+        map_counts[$picked]=$(( ${map_counts[$picked]:-0} + 1 ))
+    done
+    local best= best_count=0
+    for index in "${!map_counts[@]}"; do
+        if [ "${map_counts[$index]}" -gt "$best_count" ]; then
+            best=$index
+            best_count=${map_counts[$index]}
+        fi
+    done
+    if [ -n "$best" ]; then
+        echo "$best"
+    fi
 }
 
 is_port_open() {
@@ -125,6 +169,20 @@ done
 list_appended=("${list_layout[@]}"
     --deployment "$DEEPINFER_SERVER_DEPLOYMENT-$DEEPINFER_SERVER_LAYOUT"
     --gpu-memory-utilization "$gpu_memory_utilization")
+# NCCL_IB_GID_INDEX=auto (the B300 image's ENV): the index differs between hosts (3 on netpreme-0, 4 on spheron-b300)
+# and a wrong one fails DeepEP's GIN at start, so it is read from the host's GID tables; a number is kept as given
+if [ "${NCCL_IB_GID_INDEX:-}" = auto ]; then
+    gid_index=$(detect_roce_gid_index)
+    if [ -n "$gid_index" ]; then
+        export NCCL_IB_GID_INDEX=$gid_index
+        log "NCCL_IB_GID_INDEX=$gid_index (detected)"
+    else
+        unset NCCL_IB_GID_INDEX
+        log "no RoCE v2 IPv4 GID on this host; NCCL_IB_GID_INDEX left to NCCL's default"
+    fi
+elif [ -n "${NCCL_IB_GID_INDEX:-}" ]; then
+    log "NCCL_IB_GID_INDEX=$NCCL_IB_GID_INDEX (as set)"
+fi
 for path in "$DEEPINFER_HF_MODEL_DIR" "$DEEPINFER_SERVER_API_KEY_FILE"; do
     if ! [ -e "$path" ]; then
         log "$path is missing; mount it read-only at the same path"
