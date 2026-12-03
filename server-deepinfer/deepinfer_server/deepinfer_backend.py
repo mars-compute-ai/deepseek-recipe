@@ -312,21 +312,31 @@ class DeepInferBackend(InferenceBackend):
                 system_fingerprint=request.system_fingerprint,
             )
             while True:
-                if isinstance(event, PrefillEvent):
-                    event = await events.get()
-                    continue
-                if is_prefilling:
-                    is_prefilling = False
-                    with self._lock:
-                        self._list_prefill_load[prompt_rank] -= 1
-                if first_token_seconds is None:
-                    first_token_seconds = time.monotonic() - dispatch_time
-                num_tokens += 1
-                is_eos = event.is_finished and event.token_id == self._eos_token_id
-                if event.token_id is not None and event.token_id >= 0 and not is_eos:
-                    yield InferenceChunk.tokens([event.token_id])
-                if event.is_finished:
-                    is_finished = True
+                # every event already queued goes out in one chunk, so a request costs one hop per engine step,
+                # not one per token
+                list_batch = [event]
+                while not events.empty():
+                    list_batch.append(events.get_nowait())
+                list_token_ids = []
+                for event in list_batch:
+                    if isinstance(event, PrefillEvent):
+                        continue
+                    if is_prefilling:
+                        is_prefilling = False
+                        with self._lock:
+                            self._list_prefill_load[prompt_rank] -= 1
+                    if first_token_seconds is None:
+                        first_token_seconds = time.monotonic() - dispatch_time
+                    num_tokens += 1
+                    is_eos = event.is_finished and event.token_id == self._eos_token_id
+                    if event.token_id is not None and event.token_id >= 0 and not is_eos:
+                        list_token_ids.append(event.token_id)
+                    if event.is_finished:
+                        is_finished = True
+                        break
+                if list_token_ids:
+                    yield InferenceChunk.tokens(list_token_ids)
+                if is_finished:
                     break
                 event = await events.get()
             finish_reason = event.finish_reason
@@ -589,9 +599,20 @@ class DeepInferBackend(InferenceBackend):
                 if self._failure is not None or len(self._set_ready_ranks) == self._num_ranks:
                     self._ranks_ready.set()
                 continue
-            for event in message:
-                with self._lock:
+            # one lock and one wake-up per event loop for the whole message, not one per token: at a few hundred
+            # streams the per-token call_soon_threadsafe kept the service's event loop saturated
+            map_deliveries: dict[asyncio.AbstractEventLoop, list[tuple[asyncio.Queue, object]]] = {}
+            with self._lock:
+                for event in message:
                     stream = self._map_streams.get(event.request_id)
-                if stream is not None:
-                    loop, events, _dp_rank = stream
-                    loop.call_soon_threadsafe(events.put_nowait, event)
+                    if stream is not None:
+                        loop, events, _dp_rank = stream
+                        map_deliveries.setdefault(loop, []).append((events, event))
+            for loop, list_deliveries in map_deliveries.items():
+                loop.call_soon_threadsafe(self._deliver, list_deliveries)
+
+    @staticmethod
+    def _deliver(list_deliveries: list[tuple[asyncio.Queue, object]]) -> None:
+        """Put each event into its request's queue; runs on the requests' event loop."""
+        for events, event in list_deliveries:
+            events.put_nowait(event)
