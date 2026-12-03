@@ -40,23 +40,35 @@ log() {
 }
 
 detect_roce_gid_index() {
-    # Print the GID index of the first RoCE v2 IPv4 entry (an IPv4-mapped GID, ::ffff:a.b.c.d) of the host's RoCE
-    # ports, the one NCCL's IB transport and DeepEP's GIN need; the index most ports agree on when they differ.
+    # Print the RoCE v2 GID index NCCL's IB transport and DeepEP's GIN need, read from the GID tables under $1
+    # (default /sys/class/infiniband). Per Ethernet port: the first RoCE v2 entry with an IPv4-mapped GID
+    # (::ffff:a.b.c.d, spheron-b300: 4); a port without one gives its first RoCE v2 entry that is neither link-local
+    # (fe80::) nor all zero (netpreme-0: 3, a global IPv6 address). The index most ports agree on when they differ.
     # Prints nothing on a host without RoCE ports (InfiniBand only, or no RDMA NIC), where NCCL's default holds.
-    local port gid_path index gid kind
+    # Only the index goes to stdout, so the caller can capture it; the log lines go to stderr.
+    local root=${1:-/sys/class/infiniband}
+    local port index gid kind picked fallback
     local -A map_counts=()
-    for port in /sys/class/infiniband/*/ports/*; do
+    for port in "$root"/*/ports/*; do
         [ "$(cat "$port/link_layer" 2>/dev/null)" = Ethernet ] || continue
-        for gid_path in $(ls "$port/gids" 2>/dev/null | sort -n); do
-            index=$gid_path
+        picked=
+        fallback=
+        for index in $(ls "$port/gids" 2>/dev/null | sort -n); do
             gid=$(cat "$port/gids/$index" 2>/dev/null) || continue
             kind=$(cat "$port/gid_attrs/types/$index" 2>/dev/null) || continue
-            if [ "$kind" = "RoCE v2" ] && [[ "$gid" == 0000:0000:0000:0000:0000:ffff:* ]]; then
-                log "RoCE v2 IPv4 GID of ${port#/sys/class/infiniband/}: index $index"
-                map_counts[$index]=$(( ${map_counts[$index]:-0} + 1 ))
+            [ "$kind" = "RoCE v2" ] || continue
+            if [[ "$gid" == 0000:0000:0000:0000:0000:ffff:* ]]; then
+                picked=$index
                 break
             fi
+            if [ -z "$fallback" ] && [[ "$gid" != fe80:* ]] && [ "$gid" != 0000:0000:0000:0000:0000:0000:0000:0000 ]; then
+                fallback=$index
+            fi
         done
+        picked=${picked:-$fallback}
+        [ -n "$picked" ] || continue
+        log "RoCE v2 GID of ${port#"$root"/}: index $picked ($(cat "$port/gids/$picked"))" >&2
+        map_counts[$picked]=$(( ${map_counts[$picked]:-0} + 1 ))
     done
     local best= best_count=0
     for index in "${!map_counts[@]}"; do
@@ -65,7 +77,9 @@ detect_roce_gid_index() {
             best_count=${map_counts[$index]}
         fi
     done
-    [ -n "$best" ] && echo "$best"
+    if [ -n "$best" ]; then
+        echo "$best"
+    fi
 }
 
 is_port_open() {
