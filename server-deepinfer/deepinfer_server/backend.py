@@ -94,7 +94,7 @@ class InferenceBackend:
 
     def serves_sampling_adjustments(self) -> bool:
         """Whether the backend applies `logit_bias`, `presence_penalty` and `frequency_penalty`; otherwise the service
-        refuses a non-empty `logit_bias` and drops the penalties after the recipe's range check."""
+        refuses a non-empty `logit_bias` and a non-zero penalty with a 400 naming the parameter."""
         return False
 
     def vocab_size(self) -> int | None:

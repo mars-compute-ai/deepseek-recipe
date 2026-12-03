@@ -287,7 +287,7 @@ class DeepInferBackend(InferenceBackend):
         is_serving = self.SET_SAMPLING_ADJUSTMENT_FIELDS <= set_args
         if not is_serving:
             logging.getLogger(self.LOGGER_NAME).warning(
-                "DEEPINFER_SAMPLING_PENALTIES is on but %s takes no %s; logit_bias stays refused and penalties dropped",
+                "DEEPINFER_SAMPLING_PENALTIES is on but %s takes no %s; non-empty logit_bias and non-zero penalties are refused with a 400",
                 path,
                 ", ".join(sorted(self.SET_SAMPLING_ADJUSTMENT_FIELDS - set_args)),
             )
@@ -621,7 +621,8 @@ class DeepInferBackend(InferenceBackend):
         """Translate the request's inference options into DeepInfer's SamplingParams.
 
         `logit_bias`, `presence_penalty` and `frequency_penalty` are sent when the service set them
-        (`request.sampling_adjustments`, only for a DeepInfer that applies them); the recipe drops them otherwise.
+        (`request.sampling_adjustments`, only for a DeepInfer that applies them); otherwise the service has already
+        refused any non-trivial one with a 400.
         """
         options = request.inference_options
         map_sampling = {
