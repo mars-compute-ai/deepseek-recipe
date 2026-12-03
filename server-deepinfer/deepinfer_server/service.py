@@ -275,6 +275,7 @@ class Service:
     LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
     LOGIT_BIAS_NOT_SERVED_MESSAGE = "logit_bias is not supported by this deployment, which applies no token biases."
     LOGIT_BIAS_MAX_ENTRIES = 300
+    PENALTY_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which applies no repetition penalties."
     # the Anthropic Messages API takes temperature in [0, 1]; the recipe's shared check is the OpenAI range [0, 2]
     MESSAGES_TEMPERATURE_MESSAGE = "Invalid temperature value, the valid range of temperature is [0, 1]"
     MESSAGES_FORMAT_TYPE_MESSAGE = "Invalid output_config.format type, the supported type is json_schema"
@@ -623,15 +624,13 @@ class Service:
 
         - Chat `logit_bias`, `presence_penalty`, `frequency_penalty`: the recipe range-checks the penalties and drops
           all three. A backend that applies them gets them (`_sampling_adjustments`); otherwise a non-empty
-          `logit_bias` is refused rather than ignored, as log probabilities are, and the penalties are dropped.
+          `logit_bias` and a non-zero penalty are refused rather than ignored, as log probabilities are.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
         - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` applies it.
         The body is parsed only when it names one of these fields, so most requests pay nothing.
         """
         if protocol.name == "chat_completions":
-            list_markers = [b'"logit_bias"']
-            if self._backend.serves_sampling_adjustments():
-                list_markers += [b'"presence_penalty"', b'"frequency_penalty"']
+            list_markers = [b'"logit_bias"', b'"presence_penalty"', b'"frequency_penalty"']
         elif protocol.name == "messages":
             list_markers = [b'"temperature"', b'"output_config"']
         else:
@@ -647,6 +646,17 @@ class Service:
                     self.LOGIT_BIAS_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error", param="logit_bias"
                 )
             self._check_logit_bias(map_body["logit_bias"])
+        if protocol.name == "chat_completions" and not self._backend.serves_sampling_adjustments():
+            for name in ("presence_penalty", "frequency_penalty"):
+                value = map_body.get(name)
+                # out of [-2, 2] is left to the recipe's range check, which answers it as before
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0 and -2 <= value <= 2:
+                    raise ServiceError(
+                        self.PENALTY_NOT_SERVED_MESSAGE.format(param=name),
+                        self.STATUS_BAD_REQUEST,
+                        "invalid_request_error",
+                        param=name,
+                    )
         if protocol.name == "messages":
             temperature = map_body.get("temperature")
             if isinstance(temperature, (int, float)) and not isinstance(temperature, bool) and temperature > 1:

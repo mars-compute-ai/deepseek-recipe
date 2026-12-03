@@ -1,4 +1,5 @@
-"""Chat logit_bias, presence_penalty and frequency_penalty: refused or dropped for a backend without them (#12),
+"""Chat logit_bias, presence_penalty and frequency_penalty: refused for a backend without them (#12; non-zero
+penalties too since Raven's decision),
 validated and handed over for one that applies them (DeepInfer's DEEPINFER_SAMPLING_PENALTIES)."""
 
 import json
@@ -46,11 +47,31 @@ def test_without_support_logit_bias_is_refused() -> None:
     assert not spy.list_requests
 
 
-def test_without_support_penalties_are_dropped() -> None:
+@pytest.mark.parametrize("name, value", [("presence_penalty", 1.5), ("frequency_penalty", -0.5), ("presence_penalty", 2)])
+def test_without_support_non_zero_penalties_are_refused(name: str, value: float) -> None:
+    """Refused rather than dropped, naming the parameter, as logit_bias and logprobs are (Raven, 2026-12-03)."""
     spy = SpyBackend(is_serving=False)
-    response = chat(spy, presence_penalty=1.5, frequency_penalty=-0.5)
+    response = chat(spy, **{name: value})
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["param"] == name
+    assert not spy.list_requests
+
+
+@pytest.mark.parametrize("map_extra", [{"presence_penalty": 0, "frequency_penalty": 0.0}, {"presence_penalty": None}],
+                         ids=["zero", "null"])
+def test_without_support_zero_penalties_are_served(map_extra: dict) -> None:
+    spy = SpyBackend(is_serving=False)
+    response = chat(spy, **map_extra)
     assert response.status_code == 200, response.text
     assert spy.list_requests[-1].sampling_adjustments is None
+
+
+def test_without_support_out_of_range_penalty_is_the_recipe_400() -> None:
+    """The recipe's range check answers first, as before."""
+    spy = SpyBackend(is_serving=False)
+    response = chat(spy, frequency_penalty=3)
+    assert response.status_code == 400
+    assert "[-2, 2]" in response.json()["error"]["message"]
 
 
 # ---- a backend with them
