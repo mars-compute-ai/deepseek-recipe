@@ -43,7 +43,8 @@ detect_roce_gid_index() {
     # Print the RoCE v2 GID index NCCL's IB transport and DeepEP's GIN need, read from the GID tables under $1
     # (default /sys/class/infiniband). Per Ethernet port: the first RoCE v2 entry with an IPv4-mapped GID
     # (::ffff:a.b.c.d, spheron-b300: 4); a port without one gives its first RoCE v2 entry that is neither link-local
-    # (fe80::) nor all zero (netpreme-0: 3, a global IPv6 address). The index most ports agree on when they differ.
+    # (fe80::) nor all zero (netpreme-0: 3, a global IPv6 address). The index most ports agree on when they differ,
+    # the smallest of them on a tie.
     # Prints nothing on a host without RoCE ports (InfiniBand only, or no RDMA NIC), where NCCL's default holds.
     # Only the index goes to stdout, so the caller can capture it; the log lines go to stderr.
     local root=${1:-/sys/class/infiniband}
@@ -72,13 +73,36 @@ detect_roce_gid_index() {
     done
     local best= best_count=0
     for index in "${!map_counts[@]}"; do
-        if [ "${map_counts[$index]}" -gt "$best_count" ]; then
+        # the most ports; on a tie the smallest index, so the pick does not hang on the array's order
+        if [ "${map_counts[$index]}" -gt "$best_count" ] || { [ "${map_counts[$index]}" -eq "$best_count" ] && [ "$index" -lt "$best" ]; }; then
             best=$index
             best_count=${map_counts[$index]}
         fi
     done
     if [ -n "$best" ]; then
         echo "$best"
+    fi
+}
+
+resolve_nccl_ib_gid_index() {
+    # NCCL_IB_GID_INDEX=auto (the B300 image's ENV): the index differs between hosts (3 on netpreme-0, 4 on
+    # spheron-b300) and a wrong one fails DeepEP's GIN at start, so it is read from the host's GID tables under $1;
+    # a number set with `docker run -e` is kept as given. A detected value that is not a number is not set.
+    local gid_index
+    if [ "${NCCL_IB_GID_INDEX:-}" = auto ]; then
+        gid_index=$(detect_roce_gid_index "${1:-}")
+        if [[ "$gid_index" =~ ^[0-9]+$ ]]; then
+            export NCCL_IB_GID_INDEX=$gid_index
+            log "NCCL_IB_GID_INDEX=$gid_index (detected)"
+        elif [ -n "$gid_index" ]; then
+            unset NCCL_IB_GID_INDEX
+            log "WARNING: the RoCE GID detection gave '${gid_index//$'\n'/ }', not a number; NCCL_IB_GID_INDEX left to NCCL's default (set -e NCCL_IB_GID_INDEX=<n>)"
+        else
+            unset NCCL_IB_GID_INDEX
+            log "no RoCE v2 GID on this host; NCCL_IB_GID_INDEX left to NCCL's default"
+        fi
+    elif [ -n "${NCCL_IB_GID_INDEX:-}" ]; then
+        log "NCCL_IB_GID_INDEX=$NCCL_IB_GID_INDEX (as set)"
     fi
 }
 
@@ -171,24 +195,23 @@ list_appended=("${list_layout[@]}"
     --gpu-memory-utilization "$gpu_memory_utilization")
 # NCCL_IB_GID_INDEX=auto (the B300 image's ENV): the index differs between hosts (3 on netpreme-0, 4 on spheron-b300)
 # and a wrong one fails DeepEP's GIN at start, so it is read from the host's GID tables; a number is kept as given
-if [ "${NCCL_IB_GID_INDEX:-}" = auto ]; then
-    gid_index=$(detect_roce_gid_index)
-    if [ -n "$gid_index" ]; then
-        export NCCL_IB_GID_INDEX=$gid_index
-        log "NCCL_IB_GID_INDEX=$gid_index (detected)"
-    else
-        unset NCCL_IB_GID_INDEX
-        log "no RoCE v2 IPv4 GID on this host; NCCL_IB_GID_INDEX left to NCCL's default"
-    fi
-elif [ -n "${NCCL_IB_GID_INDEX:-}" ]; then
-    log "NCCL_IB_GID_INDEX=$NCCL_IB_GID_INDEX (as set)"
-fi
+resolve_nccl_ib_gid_index
 for path in "$DEEPINFER_HF_MODEL_DIR" "$DEEPINFER_SERVER_API_KEY_FILE"; do
     if ! [ -e "$path" ]; then
         log "$path is missing; mount it read-only at the same path"
         exit 1
     fi
 done
+# The Engram peer table reads its rows from the checkpoint: the model directory of this run unless
+# DEEPINFER_ENGRAM_HF_DIR is set, so a run that mounts the weights elsewhere (-e DEEPINFER_HF_MODEL_DIR) needs nothing more
+if [ "${DEEPINFER_ENGRAM_PEER_TABLE:-0}" = 1 ]; then
+    export DEEPINFER_ENGRAM_HF_DIR=${DEEPINFER_ENGRAM_HF_DIR:-$DEEPINFER_HF_MODEL_DIR}
+    if ! [ -d "$DEEPINFER_ENGRAM_HF_DIR" ]; then
+        log "DEEPINFER_ENGRAM_HF_DIR=$DEEPINFER_ENGRAM_HF_DIR is missing; mount the weights there or set it"
+        exit 1
+    fi
+    log "Engram peer table over ${DEEPINFER_ENGRAM_PEER_GPUS:-8} GPUs, rows from $DEEPINFER_ENGRAM_HF_DIR"
+fi
 mkdir -p "$LOG_DIR" "$MOONCAKE_LOG_DIR" "$STATE_DIR"
 
 # With --network host the node's own Mooncake or server may hold these ports; the engine would then
