@@ -405,12 +405,24 @@ def test_messages_any_forces_a_call_outside_thinking_mode(backend) -> None:
     assert backend.list_requests[-1].tool_call_grammar is None
 
 
-def test_messages_any_without_parallel_calls_allows_one(backend) -> None:
-    """`disable_parallel_tool_use` keeps the block to one call, as for a named tool."""
-    tool_choice = {"type": "any", "disable_parallel_tool_use": True}
-    response = make_client(backend).post(MAP_PATHS["messages"], json={**MESSAGES_ANY_BODY, "tool_choice": tool_choice})
-    assert response.status_code == 200, response.text
-    assert "invokes ::= invoke\n" in backend.list_requests[-1].tool_call_grammar
+@pytest.mark.parametrize("thinking", [{"type": "disabled"}, {"type": "enabled"}], ids=["thinking_off", "thinking_on"])
+@pytest.mark.parametrize("tool_choice", [{"type": "any"}, {"type": "tool", "name": "get_time"}], ids=["any", "tool"])
+def test_messages_disable_parallel_tool_use_is_ignored(backend, tool_choice, thinking) -> None:
+    """DeepSeek's Anthropic API guide says `disable_parallel_tool_use` "is ignored" for `auto`, `any` and `tool`: with
+    it set, a Messages request gets the prompt and the decoding of the same request without it, and a forced call's
+    block may hold several calls."""
+    body = {"model": MODEL, "max_tokens": 4096, "messages": [{"role": "user", "content": WEATHER}],
+            "tools": MESSAGES_TOOLS, "thinking": thinking}
+    list_requests = []
+    for choice in (tool_choice, {**tool_choice, "disable_parallel_tool_use": True}):
+        response = make_client(backend).post(MAP_PATHS["messages"], json={**body, "tool_choice": choice})
+        assert response.status_code == 200, response.text
+        list_requests.append(backend.list_requests[-1])
+    plain, disabled = list_requests
+    assert disabled.list_token_ids == plain.list_token_ids
+    assert disabled.tool_call_grammar == plain.tool_call_grammar
+    if disabled.tool_call_grammar is not None:
+        assert 'invokes ::= invoke ("\\n" invoke)*\n' in disabled.tool_call_grammar
 
 
 def test_messages_any_without_tools_forces_nothing(backend) -> None:

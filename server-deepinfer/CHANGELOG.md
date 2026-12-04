@@ -9,6 +9,11 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Changed
 
+- **Messages `disable_parallel_tool_use` is ignored for `any` and `tool`**, as DeepSeek's Anthropic API guide says
+  ("disable_parallel_tool_use is ignored" for `auto`, `any` and `tool`) and as the recipe already did for `auto` and
+  for a named tool outside thinking mode. A call the service forces (a named tool in thinking mode, #22; `any` outside
+  thinking mode, #33) was held to one call when it was set; its block may now hold several. The prompt is unchanged.
+
 - **A request the engine fails is answered, not cut off.** The headers used to leave at once, so a request the engine
   failed or refused got a 200 with an empty body, or a stream without its last event or `[DONE]`.
   - The headers now wait until the engine has taken the request. A stream then sends them with its first frames (the
@@ -71,8 +76,8 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 - **Messages `tool_choice: {"type": "any"}` forces a tool call outside thinking mode**, as DeepSeek's documents say
   ("Forces a tool call in non-thinking mode"). The recipe reads `any` as auto, so the model could answer with text.
-  The prompt stays the auto prompt; a grammar admits only a call to one of the client tools, one call when
-  `disable_parallel_tool_use` is set. In thinking mode `any` is unchanged (auto).
+  The prompt stays the auto prompt; a grammar admits only a call to one of the client tools, several calls allowed
+  (`disable_parallel_tool_use` is ignored, below). In thinking mode `any` is unchanged (auto). (#33)
 
 - **Images are served under P/D again**, when every completion rank's engine reports that it takes image token ids
   (DeepInfer 59c22ea). #17 had refused every image request under P/D with a 400. A handoff the completion engine

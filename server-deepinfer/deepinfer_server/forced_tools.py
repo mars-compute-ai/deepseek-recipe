@@ -96,7 +96,8 @@ class ForcedToolChoice:
         DeepSeek's documents say `any` "forces a tool call in non-thinking mode"; the recipe reads it as auto in every
         mode, so the model may answer text. The caller uses this outside thinking mode only, where the answer starts
         after the prompt's `</think>`, so the grammar holds from the first token. The body is not rewritten: the
-        recipe's auto prompt is the prompt. A body with a tool other than a client tool is left to the recipe.
+        recipe's auto prompt is the prompt. A body with a tool other than a client tool is left to the recipe. The
+        block may hold several calls: DeepSeek's guide says `disable_parallel_tool_use` is ignored for `any`.
 
         Args:
             body: the request body
@@ -118,7 +119,7 @@ class ForcedToolChoice:
         list_tools = cls._tools(list_defined, "input_schema", None)
         if not list_tools:
             return None
-        return cls(body, list_tools, not tool_choice.get("disable_parallel_tool_use", False))
+        return cls(body, list_tools, True)
 
     @classmethod
     def _rewrite_chat(cls, map_body: dict, tool_choice) -> tuple[list[ForcedTool], bool] | None:
@@ -171,10 +172,10 @@ class ForcedToolChoice:
         ]
         name = tool_choice.get("name")
         map_body["tools"] = [tool for tool in list_defined if tool.get("name") == name]
-        is_parallel = not tool_choice.get("disable_parallel_tool_use", False)
-        map_body["tool_choice"] = {"type": "auto", **({} if is_parallel else {"disable_parallel_tool_use": True})}
+        # DeepSeek's guide: `disable_parallel_tool_use` is ignored for `auto`, `any` and `tool`, as the recipe does
+        map_body["tool_choice"] = {"type": "auto"}
         list_tools = cls._tools(list_defined, "input_schema", name)
-        return list_tools, is_parallel
+        return list_tools, True
 
     # the value rule of each JSON Schema type: a string is text (string="true"), anything else JSON (string="false")
     MAP_TYPE_RULES = {
