@@ -282,6 +282,10 @@ class Service:
     RE_UNKNOWN_VARIANT = re.compile(r"^invalid request body: (unknown variant `(.*?)`, expected .*)$", re.DOTALL)
     LOCATE_SENTINEL = "deepinfer-locate"
     MAX_LOCATE_CANDIDATES = 8
+    RE_CHAT_ROLE_PATH = re.compile(r"^messages\[\d+\]\.role$")
+    CHAT_ROLES_EXPECTED = "expected one of `system`, `user`,"
+    # DeepSeek's API lists its Chat roles in this order
+    CHAT_ROLES_EXPECTED_WITH_DEVELOPER = "expected one of `system`, `developer`, `user`,"
     BODY_DATA_ERROR_PREFIX = "Failed to deserialize the JSON body into the target type: "
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
@@ -702,8 +706,12 @@ class Service:
         if found is None:
             return ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error")
         path = "" if found.path == "." else f"{found.path}: "
+        detail = match.group(1)
+        if protocol.name == "chat_completions" and self.RE_CHAT_ROLE_PATH.match(found.path):
+            # the recipe's Chat roles lack `developer`, which this service reads as system before the recipe parses
+            detail = detail.replace(self.CHAT_ROLES_EXPECTED, self.CHAT_ROLES_EXPECTED_WITH_DEVELOPER, 1)
         return ServiceError(
-            f"{self.BODY_DATA_ERROR_PREFIX}{path}{match.group(1)} at line {found.line} column {found.column}",
+            f"{self.BODY_DATA_ERROR_PREFIX}{path}{detail} at line {found.line} column {found.column}",
             self.STATUS_UNPROCESSABLE,
             "invalid_request_error",
             code="invalid_request_error",

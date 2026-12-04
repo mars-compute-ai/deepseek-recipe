@@ -14,7 +14,8 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   with the recipe's `invalid request body: unknown variant …` message. It is now a 422, as on DeepSeek's API:
   `Failed to deserialize the JSON body into the target type: <path>: unknown variant … at line L column C`, the
   position counted in the bytes the client sent. Chat and Responses carry `error.code: "invalid_request_error"`
-  (it was `null`). The vendor comparison covers Chat and Messages; the Responses 422 follows the same rule. When the
+  (it was `null`). An unknown Chat role is refused with DeepSeek's list of roles, `developer` included (#24). The vendor
+  comparison covers Chat, Messages and Responses (`reasoning.effort: "auto"` gets the same 422). When the
   value cannot be placed at a single path (more than 8 occurrences, or a body that is not UTF-8 or nests deeper than
   128 levels), the 400 stays. (#21)
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
@@ -22,6 +23,12 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   vendor's case, not 166). This reverts #19. (#21)
 
 ### Added
+
+- **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
+  the model thinks, then must call an allowed tool, as on DeepSeek's API. It was refused with a 400 "Thinking mode does
+  not support this tool_choice". The prompt is the thinking-mode prompt with `tool_choice` auto, holding only the
+  named tool when one is named. After `</think>` a grammar admits only a tool-call block, whose parameters follow the
+  tool's schema (order, types, required). A Messages `output_config.format` beside a forced call is dropped. (#22)
 
 - **Messages `usage.output_tokens_details.thinking_tokens`** in thinking mode: in a whole body, and in the final
   `message_delta` of a stream (not in `message_start`). As on DeepSeek's API, it is present whenever thinking is on
