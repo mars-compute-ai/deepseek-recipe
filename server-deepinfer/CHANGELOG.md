@@ -28,12 +28,13 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   match; the one left is the `at '': ` before a schema error's reason. A body over 1 MiB is not searched for its
   fault and keeps the 400. (#26)
 - **A field given twice is a 422**, ``duplicate field `<key>` ``, on the objects where DeepSeek's API was seen to
-  refuse one: the body, `thinking`, `stream_options`, a tool's `function`, a Chat message and its tool calls, a
+  refuse one: the body, `thinking`, `stream_options`, a tool and its `function`, a Chat message and its tool calls, a
   Messages message, `metadata` and Responses `reasoning`. It was read with its last value. Elsewhere (content and
   system blocks, Responses input items, Chat's `tool_choice` object, schemas, `logit_bias`, a tool call's input) and
   for a key the request type does not know, the body is served, as at the vendor. Inside a key given twice with
-  two shapes, the duplicate of the first copy is the error, as serde stops there; a body over 1 MiB is not searched.
-  (#28)
+  two shapes, serde's order holds: the first copy is read, and a fault in it comes before the duplicate at the
+  second key. In a Chat message, a duplicate `role` is met at the second key, and another field's after a fault of a
+  value before it. A tool object is checked too. A body over 1 MiB is not searched. (#28)
 - **Chat `logit_bias` given an array is ignored**, as DeepSeek's API ignores it: 200, where it was a 400. (#26)
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the

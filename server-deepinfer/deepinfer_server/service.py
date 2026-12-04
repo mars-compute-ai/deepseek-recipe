@@ -537,6 +537,7 @@ class Service:
         body_sent = body
         # a key given twice: json.loads keeps the last, so the recipe never sees it; serde refuses it
         duplicate_error = None
+        is_duplicate_yielding = False
         if BodyErrors.has_duplicate_key(body_sent):
             answer = BodyErrors(protocol.name, lambda b: protocol.request_type(self._recipe_body(protocol, b))).duplicate(
                 body_sent
@@ -545,6 +546,7 @@ class Service:
                 duplicate_error = ServiceError(
                     answer.message, answer.status, "invalid_request_error", code="invalid_request_error"
                 )
+                is_duplicate_yielding = answer.yields_on_tie
                 # serde stops at the duplicate, having read the first copy of each key above it: a fault the recipe
                 # finds in a later copy is never reached, so it reads the first copies, as the walk placed them
                 body = json.dumps(json.loads(body_sent, object_pairs_hook=BodyErrors.first_values)).encode()
@@ -563,7 +565,7 @@ class Service:
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
             first_error = self._first_body_error(protocol, str(error), body, body_sent, list_reminder_messages)
-            raise self._earlier_error(duplicate_error, first_error) from error
+            raise self._earlier_error(duplicate_error, first_error, is_duplicate_yielding) from error
         if duplicate_error is not None:
             raise duplicate_error
         if protocol.is_anthropic and list_reminder_messages is not None:
@@ -770,13 +772,16 @@ class Service:
             return error
         return ServiceError(reminder_error.message, self.STATUS_UNPROCESSABLE, "invalid_request_error", code="invalid_request_error")
 
-    def _earlier_error(self, first: ServiceError | None, second: ServiceError) -> ServiceError:
-        """Of two body errors, the one serde meets first in body order: the one with the earlier position."""
+    def _earlier_error(self, first: ServiceError | None, second: ServiceError, is_first_yielding: bool = False) -> ServiceError:
+        """Of two body errors, the one serde meets first in body order: the one with the earlier position, or on a tie
+        the second when the first yields (`BodyError.yields_on_tie`)."""
         if first is None:
             return second
         position_first = self._error_position(str(first))
         position_second = self._error_position(str(second))
-        if position_second is not None and position_first is not None and position_second < position_first:
+        if position_second is None or position_first is None:
+            return first
+        if position_second < position_first or (is_first_yielding and position_second == position_first):
             return second
         return first
 

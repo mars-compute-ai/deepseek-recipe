@@ -29,10 +29,13 @@ class BodyError:
     Attributes:
         status: 422, or 400 for the cases the vendor answers as a JSON syntax error
         message: the error message without the request id
+        yields_on_tie: whether an error placed at the same position comes first: a duplicate inside a Chat message,
+            which serde meets after a fault of a value before the second key, both placed at the message's end
     """
 
     status: int
     message: str
+    yields_on_tie: bool = False
 
 
 class BodyErrors:
@@ -159,15 +162,48 @@ class BodyErrors:
             if region is None:
                 return self._data_error(self._path_text(list_path), text, locator, end)
             if self._is_message(region):
-                _, end_message = locator.span(region)
+                start_message, end_message = locator.span(region)
                 if self._protocol_name == "chat_completions":
-                    return self._data_error(self._path_text(region), text, locator, locator.after_separator(end_message))
+                    if list_path == region and key == "role":
+                        # the tag is looked for before the message is read, so its duplicate is met at the second key
+                        return self._data_error(self._path_text(region), text, locator, end)
+                    error = self._data_error(self._path_text(region), text, locator, locator.after_separator(end_message))
+                    if list_path != region:
+                        return error
+                    message_text = body_sent.decode()[start_message:end_message]
+                    is_yielding = self._has_fault_before(root, region, key, message_text)
+                    return BodyError(error.status, error.message, yields_on_tie=is_yielding)
                 # a Messages message is checked as an object of its own, like the body: just after the second key
                 return self._data_error(self._path_text(region), text, locator, end)
             _, end_field = locator.span(region[:1])
             return self._data_error(self._path_text(region[:1]), text, locator, locator.after_field(end_field))
         except (ValueError, IndexError, KeyError):
             return None
+
+    def _has_fault_before(self, root, region: list, key: str, message_text: str) -> bool:
+        """Whether the Chat message at `region` has a fault the recipe reports, other than a missing field, among its
+        fields before the second `key`: serde reads the buffered message's fields in order and meets that fault before
+        the duplicate. A message without a role fails on its tag before any field is read."""
+        list_captured: list = []
+
+        def capture(list_pairs: list) -> dict:
+            list_captured.append(list_pairs)
+            return self.first_values(list_pairs)
+
+        json.loads(message_text, object_pairs_hook=capture)
+        list_pairs = list_captured[-1]
+        if all(name != "role" for name, _ in list_pairs):
+            return True
+        list_keys = [name for name, _ in list_pairs]
+        index_second = list_keys.index(key, list_keys.index(key) + 1)
+        variant = copy.deepcopy(root)
+        self._value(variant, region[:-1])[region[-1]] = self.first_values(list_pairs[:index_second])
+        outcome = self._outcome(variant)
+        if not outcome or "missing field" in outcome:
+            return False
+        # the fault is this message's when a plain message in its place clears it
+        self._value(variant, region[:-1])[region[-1]] = {"role": "user", "content": ""}
+        return self._outcome(variant) != outcome
 
     @staticmethod
     def first_values(list_pairs: list) -> dict:
@@ -182,7 +218,7 @@ class BodyErrors:
     # reads whole or untagged (a content or system block, a Responses input item, Chat's tool_choice object) or a
     # free-form map (a schema, logit_bias, a tool call's input), so a duplicate there is let through.
     MAP_DUPLICATE_OBJECTS = {
-        "chat_completions": [[], ["thinking"], ["stream_options"], ["tools", 0, "function"], ["messages", 0],
+        "chat_completions": [[], ["thinking"], ["stream_options"], ["tools", 0], ["tools", 0, "function"], ["messages", 0],
                              ["messages", 0, "tool_calls", 0]],
         "messages": [[], ["thinking"], ["metadata"], ["messages", 0]],
         "responses": [[], ["reasoning"]],
