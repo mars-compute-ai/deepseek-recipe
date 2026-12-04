@@ -69,6 +69,11 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   ended with an error chunk after its text, and a Messages stream with `stop_sequences` with an `error` event.
   Non-streaming bodies were not affected.
 
+- **Messages `tool_choice: {"type": "any"}` forces a tool call outside thinking mode**, as DeepSeek's documents say
+  ("Forces a tool call in non-thinking mode"). The recipe reads `any` as auto, so the model could answer with text.
+  The prompt stays the auto prompt; a grammar admits only a call to one of the client tools, one call when
+  `disable_parallel_tool_use` is set. In thinking mode `any` is unchanged (auto).
+
 - **Images are served under P/D again**, when every completion rank's engine reports that it takes image token ids
   (DeepInfer 59c22ea). #17 had refused every image request under P/D with a 400. A handoff the completion engine
   still rejects ends that request alone with an error, with a DeepInfer that reports rejections (`take_rejected`),
