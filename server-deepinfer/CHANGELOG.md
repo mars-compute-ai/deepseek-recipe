@@ -31,6 +31,16 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Added
 
+- **`latest_reminder` follows DeepSeek's rules.**
+  - Messages takes the role and renders it as Chat does. It was refused with a 422 unknown variant.
+  - Both protocols refuse a reminder that is not immediately followed by a user message, or whose content is not
+    `<date>,<weekday>,<location>,<platform>,<language>`. The checks are: at least 5 fields, a valid YYYY-MM-DD date,
+    platform `App` or `Web`, a supported language, and the date's weekday in that language. Each refusal is a 400
+    with the vendor's message and format description.
+  - A Messages reminder whose content is not text is a 422.
+  - The Messages role error lists `latest_reminder`.
+  - Supported languages so far: English and 中文. (#26)
+
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
   the model thinks, then must call an allowed tool, as on DeepSeek's API. It was refused with a 400 "Thinking mode does
   not support this tool_choice". The prompt is the thinking-mode prompt with `tool_choice` auto, holding only the

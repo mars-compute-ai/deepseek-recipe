@@ -41,6 +41,7 @@ from deepinfer_server.backend import InferenceBackend
 from deepinfer_server.body_location import BodyLocator
 from deepinfer_server.body_location import StringValue
 from deepinfer_server.forced_tools import ForcedToolChoice
+from deepinfer_server.latest_reminder import LatestReminders
 from deepinfer_server.thinking_usage import ThinkingTokens
 
 
@@ -286,6 +287,8 @@ class Service:
     CHAT_ROLES_EXPECTED = "expected one of `system`, `user`,"
     # DeepSeek's API lists its Chat roles in this order
     CHAT_ROLES_EXPECTED_WITH_DEVELOPER = "expected one of `system`, `developer`, `user`,"
+    MESSAGES_ROLES_EXPECTED = "expected one of `user`, `assistant`, `system`"
+    MESSAGES_ROLES_EXPECTED_WITH_REMINDER = "expected one of `user`, `assistant`, `system`, `latest_reminder`"
     BODY_DATA_ERROR_PREFIX = "Failed to deserialize the JSON body into the target type: "
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
@@ -531,6 +534,14 @@ class Service:
         """
         body_sent = body
         body = self._recipe_body(protocol, body)
+        list_reminder_messages = self._reminder_messages(protocol, body)
+        list_reminder_contents: list[str] = []
+        if protocol.is_anthropic and list_reminder_messages is not None:
+            self._check_reminders(protocol, list_reminder_messages, body_sent)
+            # the recipe's Messages request has no reminder role: carry each through conversion as a marked user message
+            map_reminder_body = json.loads(body)
+            list_reminder_contents = LatestReminders.mark(map_reminder_body)
+            body = json.dumps(map_reminder_body).encode()
         try:
             protocol_request = protocol.request_type(body)
         except ValueError as error:
@@ -538,6 +549,9 @@ class Service:
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
             raise self._body_error(protocol, str(error), body_sent) from error
+        if not protocol.is_anthropic and list_reminder_messages is not None:
+            # after the recipe's deserialization, whose errors DeepSeek's API reports first
+            self._check_reminders(protocol, list_reminder_messages, body_sent)
         model = protocol_request.model
         map_body = self._fields_checked_here(protocol, body)
         options_conversion = self._options if protocol.name == "chat_completions" else self._options_filled
@@ -568,13 +582,16 @@ class Service:
                 "invalid_request_error",
                 param=param,
             )
-        rendered = self._encoding.render_conversation(converted.conversation)
+        prompt_conversation = converted.conversation
+        if list_reminder_contents:
+            prompt_conversation = LatestReminders.restore(prompt_conversation, list_reminder_contents)
+        rendered = self._encoding.render_conversation(prompt_conversation)
         if rendered.image_sources and not self._backend.serves_images():
             if not self._backend.is_ready():
                 # under P/D whether images are served is known once the completion ranks report; until then, as text
                 raise ServiceError("the model is starting", self.STATUS_UNAVAILABLE, "overloaded_error")
             raise ServiceError(self.IMAGES_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
-        list_token_ids = self._encoding.encode(converted.conversation)
+        list_token_ids = self._encoding.encode(prompt_conversation)
         list_images = []
         image_token_adjustment = 0
         if rendered.image_sources:
@@ -685,6 +702,32 @@ class Service:
         # ASCII escapes keep a lone surrogate escaped, for the recipe to refuse as it would the original body
         return json.dumps(map_body).encode() if is_changed else body
 
+    def _reminder_messages(self, protocol: Protocol, body: bytes) -> list | None:
+        """The parsed `messages` of a Chat or Messages body that holds a latest_reminder message, None otherwise.
+
+        Only a body that names the role is parsed, so most requests pay nothing.
+        """
+        if protocol.name not in ("chat_completions", "messages") or b'"latest_reminder"' not in body:
+            return None
+        try:
+            map_body = json.loads(body)
+        except (ValueError, RecursionError):
+            return None
+        list_messages = map_body.get("messages") if isinstance(map_body, dict) else None
+        if not isinstance(list_messages, list):
+            return None
+        is_reminder = any(isinstance(m, dict) and m.get("role") == LatestReminders.ROLE for m in list_messages)
+        return list_messages if is_reminder else None
+
+    def _check_reminders(self, protocol: Protocol, list_messages: list, body_sent: bytes) -> None:
+        """Refuse a request whose reminders break DeepSeek's rules: 400, or 422 for a Messages reminder that is not text."""
+        error = LatestReminders(protocol.is_anthropic).check(list_messages, body_sent)
+        if error is None:
+            return
+        if error.is_body_error:
+            raise ServiceError(error.message, self.STATUS_UNPROCESSABLE, "invalid_request_error", code="invalid_request_error")
+        raise ServiceError(error.message, self.STATUS_BAD_REQUEST, "invalid_request_error", code="invalid_request_error")
+
     def _recipe_body(self, protocol: Protocol, body: bytes) -> bytes:
         """The body as the recipe reads it: on Chat, with developer messages made system messages."""
         return self._developer_as_system(body) if protocol.name == "chat_completions" else body
@@ -713,6 +756,9 @@ class Service:
         if protocol.name == "chat_completions" and self.RE_CHAT_ROLE_PATH.match(found.path):
             # the recipe's Chat roles lack `developer`, which this service reads as system before the recipe parses
             detail = detail.replace(self.CHAT_ROLES_EXPECTED, self.CHAT_ROLES_EXPECTED_WITH_DEVELOPER, 1)
+        elif protocol.name == "messages" and self.RE_CHAT_ROLE_PATH.match(found.path):
+            # nor do its Messages roles name `latest_reminder`, which this service carries through itself
+            detail = detail.replace(self.MESSAGES_ROLES_EXPECTED, self.MESSAGES_ROLES_EXPECTED_WITH_REMINDER, 1)
         return ServiceError(
             f"{self.BODY_DATA_ERROR_PREFIX}{path}{detail} at line {found.line} column {found.column}",
             self.STATUS_UNPROCESSABLE,

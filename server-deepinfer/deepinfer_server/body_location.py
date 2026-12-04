@@ -63,6 +63,33 @@ class BodyLocator:
             return []
         return self._list_found
 
+    def value_start(self, list_path: list) -> tuple[int, int]:
+        """The line and column serde_json reports for an invalid type at `list_path` (object keys and array indexes):
+        the bytes read before the value. The body must be JSON that holds the path."""
+        self._text = self._body.decode()
+        index = self._skip(0)
+        for step in list_path:
+            if isinstance(step, int):
+                if self._text[index] != "[":
+                    raise ValueError("expected an array")
+                index = self._skip(index + 1)
+                for _ in range(step):
+                    _, index = self.DECODER.raw_decode(self._text, index)
+                    index = self._skip(self._skip(index) + 1)
+            else:
+                if self._text[index] != "{":
+                    raise ValueError("expected an object")
+                index = self._skip(index + 1)
+                while True:
+                    key, index = json.decoder.scanstring(self._text, index + 1)
+                    index = self._skip(self._skip(index) + 1)
+                    if key == step:
+                        break
+                    _, index = self.DECODER.raw_decode(self._text, index)
+                    index = self._skip(self._skip(index) + 1)
+        consumed = self._text[:index]
+        return consumed.count("\n") + 1, len(consumed[consumed.rfind("\n") + 1 :].encode())
+
     def replace(self, found: StringValue, value: str) -> bytes:
         """The body with the string `found` replaced by `value`."""
         return (self._text[: found.start] + json.dumps(value) + self._text[found.end :]).encode()

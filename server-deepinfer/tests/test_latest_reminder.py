@@ -1,0 +1,157 @@
+"""latest_reminder on Chat and Messages, as DeepSeek's API answers it (vendor probe of 12-04, 27 requests)."""
+
+import json
+import pytest
+from deepinfer_server.body_location import BodyLocator
+from deepinfer_server.latest_reminder import LatestReminders
+from test_guards import MAP_PATHS
+from test_guards import MODEL
+from test_guards import make_client
+from test_vendor_parity import ThinkingBackend
+
+REMINDER = "2026-12-04,Friday,Singapore,Web,English"
+QUESTION = "What is today's date? Answer with the date only."
+TAIL = LatestReminders.FORMAT_TAIL
+
+
+@pytest.fixture
+def backend() -> ThinkingBackend:
+    return ThinkingBackend()
+
+
+def post(backend, protocol: str, list_messages: list, **map_extra):
+    body = {"model": MODEL, "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": list_messages, **map_extra}
+    return make_client(backend).post(MAP_PATHS[protocol], json=body)
+
+
+def error_of(response) -> dict:
+    return response.json()["error"]
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "messages"])
+def test_a_reminder_followed_by_a_user_message_is_rendered_alike(backend, protocol: str) -> None:
+    """Messages serves the role as Chat does, with the same prompt (vendor: 31 input tokens on both)."""
+    response = post(backend, protocol, [{"role": "latest_reminder", "content": REMINDER}, {"role": "user", "content": QUESTION}])
+    assert response.status_code == 200, response.text
+    usage = response.json()["usage"]
+    assert usage.get("prompt_tokens", usage.get("input_tokens")) == 31
+
+
+def test_messages_renders_the_reminder_where_chat_does(backend) -> None:
+    list_messages = [
+        {"role": "latest_reminder", "content": REMINDER},
+        {"role": "user", "content": QUESTION},
+        {"role": "assistant", "content": "2026-12-04"},
+        {"role": "latest_reminder", "content": "2026-12-05,Saturday,Singapore,Web,English"},
+        {"role": "user", "content": QUESTION},
+    ]
+    list_token_ids = []
+    for protocol, map_extra in [("chat_completions", {}), ("messages", {})]:
+        list_chat = [{"role": "system", "content": "Be terse."}, *list_messages] if protocol == "chat_completions" else list_messages
+        map_system = {"system": "Be terse."} if protocol == "messages" else {}
+        response = post(backend, protocol, list_chat, **map_system, **map_extra)
+        assert response.status_code == 200, response.text
+        list_token_ids.append(backend.list_requests[-1].list_token_ids)
+    assert list_token_ids[0] == list_token_ids[1]
+
+
+@pytest.mark.parametrize(
+    ("list_messages", "index"),
+    [
+        ([{"role": "user", "content": QUESTION}, {"role": "latest_reminder", "content": REMINDER}], 1),
+        ([{"role": "latest_reminder", "content": REMINDER}, {"role": "assistant", "content": "OK."}], 0),
+    ],
+    ids=["last", "then_assistant"],
+)
+def test_a_reminder_must_be_followed_by_a_user_message(backend, list_messages: list, index: int) -> None:
+    chat = post(backend, "chat_completions", list_messages)
+    assert chat.status_code == 400
+    assert error_of(chat) == {
+        "message": f"Invalid 'messages[{index}]': a message with role 'latest_reminder' must be immediately followed by "
+        "a message with role 'user'.",
+        "type": "invalid_request_error",
+        "param": None,
+        "code": "invalid_request_error",
+    }
+    messages = post(backend, "messages", list_messages)
+    assert messages.status_code == 400
+    assert messages.json() == {
+        "type": "error",
+        "error": {
+            "type": "invalid_request_error",
+            "message": f"messages.{index}: a `latest_reminder` message must be immediately followed by a `user` message",
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("content", "detail"),
+    [
+        ("2026-12-04", "latest_reminder must have at least 5 comma-separated fields, got 1."),
+        ("2026-12-04,Friday,Web,English", "latest_reminder must have at least 5 comma-separated fields, got 4."),
+        ("2026-12-04,Friday,Singapore,Web,English,Extra", "unknown platform 'English'."),
+        ("2026-13-04,Friday,Singapore,Web,English", "invalid date '2026-13-04'."),
+        ("2026-12-04,Friday,Singapore,Mobile,English", "unknown platform 'Mobile'."),
+        ("2026-12-04,Friday,Singapore,Web,Klingon", "unknown language 'Klingon'."),
+        (
+            "2026-12-04,Monday,Singapore,Web,English",
+            "weekday 'Monday' does not match date 2026-12-04 in language 'English', expected 'Friday'.",
+        ),
+        (
+            "2026-12-04,friday,Singapore,Web,English",
+            "weekday 'friday' does not match date 2026-12-04 in language 'English', expected 'Friday'.",
+        ),
+        (
+            "2026-12-04,,Singapore,Web,English",
+            "weekday '' does not match date 2026-12-04 in language 'English', expected 'Friday'.",
+        ),
+    ],
+    ids=["one_field", "four_fields", "six_fields", "bad_date", "bad_platform", "unknown_language", "wrong_weekday",
+         "lowercase_weekday", "empty_weekday"],
+)
+def test_reminder_fields_are_checked(backend, content: str, detail: str) -> None:
+    list_messages = [{"role": "latest_reminder", "content": content}, {"role": "user", "content": QUESTION}]
+    chat = post(backend, "chat_completions", list_messages)
+    assert chat.status_code == 400
+    assert error_of(chat)["message"] == f"Invalid 'messages[0].content': {detail}{TAIL}"
+    assert error_of(chat)["code"] == "invalid_request_error"
+    messages = post(backend, "messages", list_messages)
+    assert messages.status_code == 400
+    assert error_of(messages)["message"] == f"Invalid 'messages.0.content': {detail}{TAIL}"
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["2026-12-04,Friday,,Web,English", "2026-12-04,Friday,Singapore, SG,Web,English", "2026-12-04,星期五,北京,App,中文"],
+    ids=["empty_location", "location_with_comma", "chinese"],
+)
+def test_reminders_the_vendor_accepts(backend, content: str) -> None:
+    list_messages = [{"role": "latest_reminder", "content": content}, {"role": "user", "content": QUESTION}]
+    for protocol in ("chat_completions", "messages"):
+        response = post(backend, protocol, list_messages)
+        assert response.status_code == 200, (protocol, response.text)
+
+
+def test_a_messages_reminder_that_is_not_text_is_a_422(backend) -> None:
+    """The vendor's own body (compact, model deepseek-flash) puts the error at column 121, where the value starts."""
+    list_messages = [
+        {"role": "latest_reminder", "content": [{"type": "text", "text": REMINDER}]},
+        {"role": "user", "content": QUESTION},
+    ]
+    vendor_body = {"model": "deepseek-flash", "max_tokens": 20, "thinking": {"type": "disabled"}, "messages": list_messages}
+    assert BodyLocator(json.dumps(vendor_body, separators=(",", ":")).encode()).value_start(["messages", 0, "content"]) == (1, 121)
+    response = post(backend, "messages", list_messages)
+    assert response.status_code == 422
+    message = error_of(response)["message"]
+    assert message.startswith(
+        "Failed to deserialize the JSON body into the target type: messages[0].content: invalid type: sequence, "
+        "expected a string at line 1 column "
+    )
+
+
+def test_a_system_message_before_the_reminder(backend) -> None:
+    list_messages = [{"role": "latest_reminder", "content": REMINDER}, {"role": "user", "content": QUESTION}]
+    chat = post(backend, "chat_completions", [{"role": "system", "content": "Be terse."}, *list_messages])
+    messages = post(backend, "messages", list_messages, system="Be terse.")
+    assert chat.status_code == messages.status_code == 200
+    assert chat.json()["usage"]["prompt_tokens"] == messages.json()["usage"]["input_tokens"]
