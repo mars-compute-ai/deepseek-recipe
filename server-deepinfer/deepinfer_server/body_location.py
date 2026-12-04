@@ -1,6 +1,7 @@
 """Where a string value sits in a JSON request body, to name it as DeepSeek's API does in a rejection."""
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -23,6 +24,16 @@ class StringValue:
     column: int
     start: int
     end: int
+
+
+class _DuplicateFound(Exception):
+    """Ends a walk at the first key given twice in one object."""
+
+    def __init__(self, list_path: list, key: str, end: int) -> None:
+        super().__init__(key)
+        self.list_path = list_path
+        self.key = key
+        self.end = end
 
 
 class _EnoughFound(Exception):
@@ -101,6 +112,54 @@ class BodyLocator:
         if self._text[index] == ",":
             return self._skip(index + 1)
         return index + 1 if self._text[index] in "]}" else index
+
+    def first_duplicate(self, is_counted: Callable[[list, str], bool]) -> tuple[list, str, int] | None:
+        """The first key given twice in one object, in body order, that `is_counted(object path, key)` accepts: the
+        object's path, the key, and the index just after the second key's closing quote, where serde_json reports
+        `duplicate field`. None when there is none, or when the body is not UTF-8 JSON or nests deeper than serde_json's
+        limit."""
+        self._is_counted = is_counted
+        try:
+            self._text = self._body.decode()
+            self._walk_for_duplicate(self._skip(0), [], 0)
+        except _DuplicateFound as found:
+            return found.list_path, found.key, found.end
+        except (ValueError, IndexError, RecursionError):
+            return None
+        return None
+
+    def _walk_for_duplicate(self, index: int, list_path: list, depth: int) -> int:
+        index = self._skip(index)
+        char = self._text[index]
+        if char not in "{[":
+            _, end = self.DECODER.raw_decode(self._text, index)
+            return end
+        if depth >= self.MAX_DEPTH:
+            raise ValueError("nested too deep")
+        index = self._skip(index + 1)
+        if char == "[":
+            position = 0
+            if self._text[index] == "]":
+                return index + 1
+            while True:
+                index = self._skip(self._walk_for_duplicate(index, [*list_path, position], depth + 1))
+                if self._text[index] == "]":
+                    return index + 1
+                index += 1
+                position += 1
+        set_keys: set[str] = set()
+        if self._text[index] == "}":
+            return index + 1
+        while True:
+            key, end_key = json.decoder.scanstring(self._text, self._skip(index) + 1)
+            if key in set_keys and self._is_counted(list_path, key):
+                raise _DuplicateFound(list_path, key, end_key)
+            set_keys.add(key)
+            index = self._skip(end_key) + 1
+            index = self._skip(self._walk_for_duplicate(index, [*list_path, key], depth + 1))
+            if self._text[index] == "}":
+                return index + 1
+            index += 1
 
     def after_field(self, index: int) -> int:
         """Where serde stands after a field it read whole: past the value, and past the object's `}` when the field

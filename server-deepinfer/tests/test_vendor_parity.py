@@ -637,3 +637,101 @@ def test_the_first_of_two_identical_faults_is_named(backend, protocol: str, inde
     assert response.status_code == 422, response.text
     message = response.json()["error"]["message"]
     assert message.startswith(f"Failed to deserialize the JSON body into the target type: {path}: ")
+
+
+def duplicate_body(fields: str) -> bytes:
+    return ('{"model": "' + MODEL + '", "messages": [{"role": "user", "content": "hi"}], ' + fields + "}").encode()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"foo": 1, "foo": 2',
+        '"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "type": "object"}}}]',
+        '"response_format": {"type": "json_schema", "json_schema": {"name": "o", "schema": {"type": "object", "type": "object"}}}',
+    ],
+    ids=["unknown_field", "tool_schema", "response_schema"],
+)
+def test_a_duplicate_serde_would_not_refuse_is_accepted(backend, fields: str) -> None:
+    """serde refuses a known struct field given twice; it ignores unknown fields and keeps the last key of a free-form
+    map such as a JSON schema."""
+    response = post_raw(backend, "chat_completions", duplicate_body(fields))
+    assert response.status_code == 200, response.text
+
+
+def test_a_duplicate_struct_field_is_named_with_its_object(backend) -> None:
+    body = duplicate_body('"thinking": {"type": "disabled", "type": "enabled"}')
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 422, response.text
+    column = body.rindex(b'"type"') + len(b'"type"')
+    assert response.json()["error"]["message"] == (
+        f"Failed to deserialize the JSON body into the target type: thinking: duplicate field `type` at line 1 column {column}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "fault"),
+    [('"temperature": "x", "seed": 1, "seed": 2', "temperature"), ('"seed": 1, "seed": 2, "temperature": "x"', "duplicate")],
+    ids=["type_error_first", "duplicate_first"],
+)
+def test_the_first_of_a_duplicate_and_a_type_error_is_reported(backend, fields: str, fault: str) -> None:
+    """serde meets the faults in body order and stops at the first."""
+    response = post_raw(backend, "chat_completions", duplicate_body(fields))
+    assert response.status_code == 422, response.text
+    message = response.json()["error"]["message"]
+    assert ("duplicate field `seed`" in message) == (fault == "duplicate")
+
+
+VENDOR_DUPLICATES = json.loads((Path(__file__).parent / "data" / "vendor_duplicates.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("case", VENDOR_DUPLICATES, ids=[case["case"] for case in VENDOR_DUPLICATES])
+def test_a_duplicate_key_gets_the_vendors_answer(case: dict) -> None:
+    """Each of the vendor's answers to a key given twice: 422 `duplicate field` on the objects it checks (the body,
+    thinking, stream_options, a tool's function, a Chat message and its tool calls, a Messages message, metadata,
+    reasoning), 200 elsewhere. The backend serves logit_bias, as the deployment does."""
+    backend = MockBackend(tokenizer=TOKENIZER, token_interval_seconds=0.0, is_serving_sampling_adjustments=True,
+                          vocab_size=129280)
+    body = case["body"]
+    if case["status"] == 200:
+        body = body.replace('"deepseek-flash"', json.dumps(MODEL))
+    response = post_raw(backend, MAP_VENDOR_PROTOCOLS[case["protocol"]], body.encode())
+    assert response.status_code == case["status"], response.text
+    if case["message"] is not None:
+        assert response.json()["error"]["message"] == case["message"]
+
+
+@pytest.mark.parametrize(
+    ("protocol", "body", "message"),
+    [
+        ("chat", '{"model":"M","messages":[{"role":"user","content":"a","content":"b"}],"messages":{}}',
+         "messages[0]: duplicate field `content` at line 1 column 95"),
+        ("chat", '{"model":"M","messages":[{"role":"user","content":"a","content":"b"}],"messages":5}',
+         "messages[0]: duplicate field `content` at line 1 column 95"),
+        ("chat", '{"model":"M","messages":[{"role":"user","content":"a"}],"thinking":{"type":"disabled","type":"enabled"},"thinking":5}',
+         "thinking: duplicate field `type` at line 1 column 118"),
+        ("messages", '{"model":"M","max_tokens":5,"messages":[{"role":"user","content":"a","content":"b"}],"messages":{}}',
+         "messages[0]: duplicate field `content` at line 1 column 104"),
+        ("messages", '{"model":"M","max_tokens":5,"messages":[{"role":"user","content":"a"}],"metadata":{"user_id":"a","user_id":"b"},"metadata":[]}',
+         "metadata: duplicate field `user_id` at line 1 column 132"),
+        ("responses", '{"model":"M","input":"a","reasoning":{"effort":"low","effort":"low"},"reasoning":7}',
+         "reasoning: duplicate field `effort` at line 1 column 87"),
+    ],
+)
+def test_a_key_given_twice_in_two_shapes_stops_at_the_first_copy(protocol: str, body: str, message: str) -> None:
+    """serde stops at the duplicate inside the first copy of a key given twice, whatever shape the later copy has: its
+    422, never the later copy's error or a 500 (f6a73b47's review of #28)."""
+    # the columns count the served model's name, as each body is sent
+    body = body.replace('"M"', json.dumps(MODEL))
+    response = post_raw(ThinkingBackend(), MAP_VENDOR_PROTOCOLS[protocol], body.encode())
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == f"Failed to deserialize the JSON body into the target type: {message}"
+
+
+def test_a_duplicate_in_a_body_over_the_search_cap_is_not_searched() -> None:
+    """Like a fault's search, a duplicate's stops at 1 MiB, so a large body is not walked key by key; it is read with
+    the last value of each key, as before."""
+    body = '{"model":%s,"messages":[%s{"role":"user","content":"a","content":"b"}]}' % (
+        json.dumps(MODEL), '{"role":"user","content":"x"},' * 40000)
+    assert len(body) > BodyErrors.MAX_SEARCH_BYTES
+    assert post_raw(ThinkingBackend(), MAP_VENDOR_PROTOCOLS["chat"], body.encode()).status_code == 200

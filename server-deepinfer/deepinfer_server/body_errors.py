@@ -18,6 +18,10 @@ from dataclasses import dataclass
 from deepinfer_server.body_location import BodyLocator
 
 
+class _DuplicateKey(Exception):
+    """Ends a parse at the first object that gives a key twice."""
+
+
 @dataclass(frozen=True)
 class BodyError:
     """The vendor's answer to a body the recipe could not read.
@@ -25,10 +29,13 @@ class BodyError:
     Attributes:
         status: 422, or 400 for the cases the vendor answers as a JSON syntax error
         message: the error message without the request id
+        yields_on_tie: whether an error placed at the same position comes first: a duplicate inside a Chat message,
+            which serde meets after a fault of a value before the second key, both placed at the message's end
     """
 
     status: int
     message: str
+    yields_on_tie: bool = False
 
 
 class BodyErrors:
@@ -104,6 +111,156 @@ class BodyErrors:
             return self._error(list_path, text, root, locator)
         except (ValueError, IndexError, KeyError, RecursionError):
             return None
+
+    @staticmethod
+    def has_duplicate_key(body: bytes) -> bool:
+        """Whether some object of the body gives a key twice: a cheap check, by the C parser, before the walk that
+        places it."""
+
+        def check(list_pairs: list) -> dict:
+            map_object = dict(list_pairs)
+            if len(map_object) != len(list_pairs):
+                raise _DuplicateKey
+            return map_object
+
+        try:
+            json.loads(body, object_pairs_hook=check)
+        except _DuplicateKey:
+            return True
+        except (ValueError, RecursionError):
+            return False
+        return False
+
+    def duplicate(self, body_sent: bytes) -> BodyError | None:
+        """The vendor's 422 for the first key the body gives twice in one object, or None when there is none.
+
+        serde rejects a field of a struct given twice, `duplicate field`, just after the second key. A key the struct
+        does not know is ignored, given twice or not, and a free-form object (a schema, `logit_bias`, a tool call's
+        input) is a map that keeps the last value; neither counts. Where serde reads the object whole (a message, a
+        field of several forms, Responses `input`), the fault is reported as any other there.
+        """
+        if len(body_sent) > self.MAX_SEARCH_BYTES:
+            return None
+        try:
+            # serde stops at the duplicate, so a key given twice above it holds its first value, the one the walk
+            # goes through: the tree it probes keeps first values, where json.loads keeps last ones
+            root = json.loads(body_sent, object_pairs_hook=self.first_values)
+        except (ValueError, RecursionError):
+            return None
+        baseline = self._outcome(root)
+        locator = BodyLocator(body_sent)
+        found = locator.first_duplicate(lambda list_path, key: self._is_field(root, list_path, key, baseline))
+        if found is None:
+            return None
+        list_path, key, end = found
+        text = f"duplicate field `{key}`"
+        try:
+            region = next(
+                (list_path[:length] for length in range(1, len(list_path) + 1) if self._is_whole(list_path[:length])),
+                None,
+            )
+            if region is None:
+                return self._data_error(self._path_text(list_path), text, locator, end)
+            if self._is_message(region):
+                start_message, end_message = locator.span(region)
+                if self._protocol_name == "chat_completions":
+                    if list_path == region and key == "role":
+                        # the tag is looked for before the message is read, so its duplicate is met at the second key
+                        return self._data_error(self._path_text(region), text, locator, end)
+                    error = self._data_error(self._path_text(region), text, locator, locator.after_separator(end_message))
+                    if list_path != region:
+                        return error
+                    message_text = body_sent.decode()[start_message:end_message]
+                    is_yielding = self._has_fault_before(root, region, key, message_text)
+                    return BodyError(error.status, error.message, yields_on_tie=is_yielding)
+                # a Messages message is checked as an object of its own, like the body: just after the second key
+                return self._data_error(self._path_text(region), text, locator, end)
+            _, end_field = locator.span(region[:1])
+            return self._data_error(self._path_text(region[:1]), text, locator, locator.after_field(end_field))
+        except (ValueError, IndexError, KeyError):
+            return None
+
+    def _has_fault_before(self, root, region: list, key: str, message_text: str) -> bool:
+        """Whether the Chat message at `region` has a fault the recipe reports, other than a missing field, among its
+        fields before the second `key`: serde reads the buffered message's fields in order and meets that fault before
+        the duplicate. A message without a role fails on its tag before any field is read."""
+        list_captured: list = []
+
+        def capture(list_pairs: list) -> dict:
+            list_captured.append(list_pairs)
+            return self.first_values(list_pairs)
+
+        json.loads(message_text, object_pairs_hook=capture)
+        list_pairs = list_captured[-1]
+        if all(name != "role" for name, _ in list_pairs):
+            return True
+        list_keys = [name for name, _ in list_pairs]
+        index_second = list_keys.index(key, list_keys.index(key) + 1)
+        variant = copy.deepcopy(root)
+        self._value(variant, region[:-1])[region[-1]] = self.first_values(list_pairs[:index_second])
+        outcome = self._outcome(variant)
+        if not outcome or "missing field" in outcome:
+            return False
+        # the fault is this message's when a plain message in its place clears it
+        self._value(variant, region[:-1])[region[-1]] = {"role": "user", "content": ""}
+        return self._outcome(variant) != outcome
+
+    @staticmethod
+    def first_values(list_pairs: list) -> dict:
+        """An object with the first value of each key."""
+        map_object: dict = {}
+        for key, value in list_pairs:
+            map_object.setdefault(key, value)
+        return map_object
+
+    # the objects DeepSeek's API was seen to refuse a duplicate field in (1b02675b's probe of 25 bodies, review of
+    # #28): their shapes, an int standing for any array index. Elsewhere it serves the body, through a value serde
+    # reads whole or untagged (a content or system block, a Responses input item, Chat's tool_choice object) or a
+    # free-form map (a schema, logit_bias, a tool call's input), so a duplicate there is let through.
+    MAP_DUPLICATE_OBJECTS = {
+        "chat_completions": [[], ["thinking"], ["stream_options"], ["tools", 0], ["tools", 0, "function"], ["messages", 0],
+                             ["messages", 0, "tool_calls", 0]],
+        "messages": [[], ["thinking"], ["metadata"], ["messages", 0]],
+        "responses": [[], ["reasoning"]],
+    }
+
+    def _is_duplicate_object(self, list_path: list) -> bool:
+        """Whether the object at `list_path` is one whose duplicate fields the vendor refuses."""
+        for list_shape in self.MAP_DUPLICATE_OBJECTS[self._protocol_name]:
+            if len(list_shape) == len(list_path) and all(
+                isinstance(step, int) if isinstance(shape, int) else step == shape
+                for shape, step in zip(list_shape, list_path)
+            ):
+                return True
+        return False
+
+    def _is_field(self, root, list_path: list, key: str, baseline: str) -> bool:
+        """Whether `key` of the object at `list_path` is a field whose duplicate the vendor refuses: the object is one
+        it was seen to check, and the key a field the request type knows there, which a value it could never take
+        shows by changing the recipe's answer. An unknown key is ignored, given twice or not."""
+        if not self._is_duplicate_object(list_path):
+            return False
+        if self._num_parses >= self.MAX_PARSES:
+            return False
+        self._num_parses += 1
+        variant = copy.deepcopy(root)
+        try:
+            holder = self._value(variant, list_path)
+        except (KeyError, IndexError, TypeError):
+            # inside the later copy of a key given twice where it is not counted, which the first-value tree lacks
+            return False
+        if not isinstance(holder, dict):
+            return False
+        holder[key] = [[[]]]
+        return self._outcome(variant) != baseline
+
+    def _outcome(self, value) -> str:
+        """The recipe's answer to a body: its error, or the empty string when it reads the body."""
+        try:
+            self._parse(json.dumps(value).encode())
+        except ValueError as error:
+            return str(error)
+        return ""
 
     def _error(self, list_path: list, text: str, root, locator: BodyLocator) -> BodyError:
         text = self._vendor_text(text)

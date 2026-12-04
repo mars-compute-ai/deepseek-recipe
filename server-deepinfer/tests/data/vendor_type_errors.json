@@ -2290,6 +2290,20 @@
     ]
    },
    "served_model": true
+  },
+  {
+   "case": "EDGE-E4-chat-duplicate-model",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: duplicate field `model` at line 1 column 35",
+   "body": "{\"model\": \"deepseek-flash\", \"model\": \"deepseek-flash\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 5}"
+  },
+  {
+   "case": "EDGE-E4b-chat-duplicate-max_tokens",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: duplicate field `max_tokens` at line 1 column 106",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 5}"
   }
  ]
 }
