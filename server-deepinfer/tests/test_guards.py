@@ -733,7 +733,7 @@ def sse_events_without_ids(text: str) -> list[str]:
     for event in text.split("\n\n"):
         if "data:" not in event:
             continue
-        event = re.sub(r'"(id|created|created_at|item_id|signature)":("[^"]*"|\d+)', r'"\1":_', event)
+        event = re.sub(r'"(id|created|created_at|completed_at|item_id|signature)":("[^"]*"|\d+)', r'"\1":_', event)
         event = re.sub(r'(msg|resp|rs|fc)_[0-9a-f]{8,}', r'\1_', event)
         list_events.append(event)
     return list_events
