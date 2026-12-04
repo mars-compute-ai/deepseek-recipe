@@ -48,7 +48,8 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
     with the vendor's message and format description.
   - A Messages reminder whose content is not text is a 422.
   - The Messages role error lists `latest_reminder`.
-  - Supported languages so far: English and 中文. (#26)
+  - The supported languages are the nine DeepSeek's API knows, by these exact names: English, 中文, 日本語, 한국어,
+    Deutsch, العربية, हिन्दी, ไทย, Türkçe. (#26)
 
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
   the model thinks, then must call an allowed tool, as on DeepSeek's API. It was refused with a 400 "Thinking mode does

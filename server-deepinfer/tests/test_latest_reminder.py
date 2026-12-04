@@ -155,3 +155,43 @@ def test_a_system_message_before_the_reminder(backend) -> None:
     messages = post(backend, "messages", list_messages, system="Be terse.")
     assert chat.status_code == messages.status_code == 200
     assert chat.json()["usage"]["prompt_tokens"] == messages.json()["usage"]["input_tokens"]
+
+
+@pytest.mark.parametrize(
+    ("language", "friday"),
+    [("English", "Friday"), ("中文", "星期五"), ("日本語", "金曜日"), ("한국어", "금요일"), ("Deutsch", "Freitag"),
+     ("العربية", "الجمعة"), ("हिन्दी", "शुक्रवार"), ("ไทย", "วันศุกร์"), ("Türkçe", "Cuma")],
+)
+def test_the_languages_the_vendor_knows(backend, language: str, friday: str) -> None:
+    """The nine languages of the vendor's second probe, each with its Friday as the vendor spells it."""
+    content = f"2026-12-04,{friday},X,Web,{language}"
+    response = post(backend, "chat_completions", [{"role": "latest_reminder", "content": content}, {"role": "user", "content": QUESTION}])
+    assert response.status_code == 200, response.text
+    wrong = post(backend, "chat_completions", [{"role": "latest_reminder", "content": f"2026-12-04,Xday,X,Web,{language}"}, {"role": "user", "content": QUESTION}])
+    assert f"expected '{friday}'." in error_of(wrong)["message"]
+
+
+@pytest.mark.parametrize("language", ["Español", "Français", "Русский", "繁體中文", "简体中文", "Chinese", "english"])
+def test_languages_the_vendor_does_not_know(backend, language: str) -> None:
+    content = f"2026-12-04,Friday,X,Web,{language}"
+    response = post(backend, "chat_completions", [{"role": "latest_reminder", "content": content}, {"role": "user", "content": QUESTION}])
+    assert response.status_code == 400
+    assert error_of(response)["message"].startswith(f"Invalid 'messages[0].content': unknown language '{language}'.")
+
+
+@pytest.mark.parametrize(
+    ("content", "detail"),
+    [
+        ("2026-13-04,Friday,X,Mobile,English", "invalid date '2026-13-04'."),
+        ("2026-13-04,Friday,X,Web,Klingon", "invalid date '2026-13-04'."),
+        ("2026-12-04,Monday,X,Mobile,English", "unknown platform 'Mobile'."),
+        ("2026-12-04,Monday,X,Web,Klingon", "unknown language 'Klingon'."),
+        ("2026-13-04,Friday,Web,English", "latest_reminder must have at least 5 comma-separated fields, got 4."),
+    ],
+    ids=["date_before_platform", "date_before_language", "platform_before_weekday", "language_before_weekday",
+         "count_before_date"],
+)
+def test_the_order_of_the_checks(backend, content: str, detail: str) -> None:
+    """The vendor's order, from its second probe: field count, date, platform, language, weekday."""
+    response = post(backend, "chat_completions", [{"role": "latest_reminder", "content": content}, {"role": "user", "content": QUESTION}])
+    assert error_of(response)["message"] == f"Invalid 'messages[0].content': {detail}{TAIL}"

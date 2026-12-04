@@ -1,5 +1,5 @@
 {
- "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in.",
+ "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines.",
  "cases": [
   {
    "case": "T-chat-assistant_tool_calls-dict",
@@ -1343,6 +1343,184 @@
    },
    "status": 422,
    "message": "Failed to deserialize the JSON body into the target type: tools: invalid type: string \"x\", expected a sequence at line 1 column 148"
+  },
+  {
+   "case": "P2-C1-chat-temperature-str",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"1\", expected f32 at line 1 column 147",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "temperature": "1"
+   }
+  },
+  {
+   "case": "P2-C2-chat-max_tokens-neg",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid value: integer `-1`, expected u32 at line 1 column 44",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": -1,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C3-chat-tools0-function-str",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools[0].function: invalid type: string \"get_weather\", expected struct RequestFunctionObject at line 1 column 185",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": "get_weather"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C4-chat-user-content-int",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 1 column 126",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 123
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C4b-chat-second-user-content-int",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[2]: content should be a string or a list at line 1 column 204",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "hello"
+     },
+     {
+      "role": "user",
+      "content": 123
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C5-messages-max_tokens-str",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"20\", expected u32 at line 1 column 46",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": "20",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C6-responses-input-int",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: input should be a string or a list of input items at line 1 column 40",
+   "request": {
+    "model": "deepseek-flash",
+    "input": 123,
+    "max_output_tokens": 20
+   }
+  },
+  {
+   "case": "P2-C7-chat-temperature-str-multiline",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"1\", expected f32 at line 13 column 20",
+   "body": "{\n  \"model\": \"deepseek-flash\",\n  \"max_tokens\": 20,\n  \"thinking\": {\n    \"type\": \"disabled\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"temperature\": \"1\"\n}"
+  },
+  {
+   "case": "P2-C8-chat-user-content-int-multiline",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 12 column 3",
+   "body": "{\n  \"model\": \"deepseek-flash\",\n  \"max_tokens\": 20,\n  \"thinking\": {\n    \"type\": \"disabled\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": 123\n    }\n  ]\n}"
+  },
+  {
+   "case": "P2-C9-chat-first-of-three-content-int",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 1 column 127",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 123
+     },
+     {
+      "role": "assistant",
+      "content": "x"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
   }
  ]
 }

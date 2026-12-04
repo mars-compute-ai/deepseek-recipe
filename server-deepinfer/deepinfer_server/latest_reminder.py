@@ -37,10 +37,19 @@ class LatestReminders:
     ROLE = "latest_reminder"
     MIN_FIELDS = 5
     SET_PLATFORMS = {"App", "Web"}
-    # the weekday names of each supported language, Monday first; DeepSeek's API compares them case-sensitively
+    # the languages DeepSeek's API knows (vendor probes of 12-04: these 9, by these exact names) and their weekday
+    # names, Monday first, compared case-sensitively; the vendor confirmed each language's Friday, the other days are
+    # the languages' standard names
     MAP_WEEKDAYS = {
         "English": ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"],
         "中文": ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"],
+        "日本語": ["月曜日", "火曜日", "水曜日", "木曜日", "金曜日", "土曜日", "日曜日"],
+        "한국어": ["월요일", "화요일", "수요일", "목요일", "금요일", "토요일", "일요일"],
+        "Deutsch": ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"],
+        "العربية": ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"],
+        "हिन्दी": ["सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार", "रविवार"],
+        "ไทย": ["วันจันทร์", "วันอังคาร", "วันพุธ", "วันพฤหัสบดี", "วันศุกร์", "วันเสาร์", "วันอาทิตย์"],
+        "Türkçe": ["Pazartesi", "Salı", "Çarşamba", "Perşembe", "Cuma", "Cumartesi", "Pazar"],
     }
     RE_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
     FORMAT_TAIL = (

@@ -49,6 +49,7 @@ class BodyErrors:
         "struct MessagesThinking": "struct ThinkingOptions",
         "enum ChatCompletionResponseFormat": "enum ResponseFormat",
         "struct ChatCompletionStreamOptions": "struct StreamOptions",
+        "struct ChatCompletionFunctionDefinition": "struct RequestFunctionObject",
         "enum MessagesMessage": "enum MessageParam",
         "enum MessagesToolChoice": "enum AnthropicToolChoice",
         "struct MessagesMetadata": "struct Metadata",

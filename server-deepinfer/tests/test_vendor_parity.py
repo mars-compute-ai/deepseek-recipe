@@ -581,7 +581,7 @@ def test_a_body_the_request_type_cannot_read_gets_the_vendors_answer(backend, ca
     `Failed to deserialize the JSON body into the target type: <path>: <serde text> at line L column C`, or for a tag
     given a number the vendor's 400 `Failed to parse the request body as JSON: <path>: expected value at …`. The
     request is the vendor's, sent with the bytes it was sent with; it fails before the model name is read."""
-    body = json.dumps(case["request"], ensure_ascii=False).encode()
+    body = case["body"].encode() if "body" in case else json.dumps(case["request"], ensure_ascii=False).encode()
     response = post_raw(backend, MAP_VENDOR_PROTOCOLS[case["protocol"]], body)
     assert response.status_code == case["status"], response.text
     map_error = response.json()["error"]
