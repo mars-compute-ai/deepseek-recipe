@@ -87,6 +87,12 @@ class RecordHandler(logging.Handler):
         self.list_messages.append(record.getMessage())
 
 
+@pytest.fixture(autouse=True)
+def without_deployment_prefix_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployment image exports DEEPINFER_MOONCAKE_PREFIX_CACHE=1, which adds a phase these stand-ins don't answer."""
+    monkeypatch.delenv("DEEPINFER_MOONCAKE_PREFIX_CACHE", raising=False)
+
+
 @pytest.fixture
 def pd_images(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> DeepInferBackend:
     """A P/D backend serving images over stand-in ranks, in the IMAGES_ENV mode the test names."""
@@ -239,3 +245,19 @@ def test_a_warmup_that_raises_ends_failed_with_its_reason(backend: DeepInferBack
     wait_until(backend.is_ready)
     report = backend.warmup_report()
     assert (report["state"], report["detail"]) == ("failed", "ModuleNotFoundError: No module named 'PIL'")
+
+
+@pytest.mark.parametrize("pd_images", ["all"], indirect=True)
+def test_a_pd_image_warmup_error_of_its_own_keeps_images_on(pd_images: DeepInferBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under P/D, an image warm-up that fails for a reason of its own (a missing PIL), not the engine's, leaves images
+    on, says why in the report, and lets the warm-up finish."""
+
+    async def raise_error(rng, side: int) -> None:
+        raise ModuleNotFoundError("No module named 'PIL'")
+
+    monkeypatch.setattr(pd_images, "_drain_image_warmup", raise_error)
+    ready_with_messages(pd_images)
+    report = pd_images.warmup_report()
+    assert report["state"] == "done", report
+    assert report["detail"] == "the image warm-up failed under P/D: ModuleNotFoundError: No module named 'PIL'"
+    assert pd_images.serves_images()

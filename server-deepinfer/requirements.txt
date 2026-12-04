@@ -1,4 +1,6 @@
-# The service's own imports; the DeepInfer engine and its dependencies come with the engine's environment
+# The service's own imports; the DeepInfer engine and its dependencies come with the engine's environment. The
+# deployment image is built from a prepared environment and does not install this file: it says what that
+# environment must hold.
 deepseek-recipe==0.2.0
 fastapi>=0.115,<1
 uvicorn>=0.34,<1

@@ -593,19 +593,24 @@ class DeepInferBackend(InferenceBackend):
         try:
             asyncio.run(self._warm_up_phases())
         except BackendError as error:
-            self._warmup_report.detail = str(error)
+            self._add_warmup_detail(str(error))
             self._warmup_report.state = "failed"
         except Exception as error:
             # any other failure still ends the warm-up with its reason: otherwise the report stays "running" and
             # /health answers 503 for good, saying nothing
             logger.exception("the warm-up failed")
-            self._warmup_report.detail = f"{type(error).__name__}: {error}"
+            self._add_warmup_detail(f"{type(error).__name__}: {error}")
             self._warmup_report.state = "failed"
         else:
             self._warmup_report.state = "done"
         finally:
             self._warmup_report.seconds = round(time.monotonic() - start_time, 1)
             logger.info(json.dumps({"warmup": "end", **self._warmup_report.to_dict()}))
+
+    def _add_warmup_detail(self, text: str) -> None:
+        """Add to the warm-up report's detail, keeping what an earlier phase put there."""
+        detail = self._warmup_report.detail
+        self._warmup_report.detail = f"{detail}; {text}" if detail else text
 
     async def _warm_up_phases(self) -> None:
         """Prefill every bucket length on every prompt rank, decode one staggered wave of decode_batch requests per rank, then save and hit one prefix per rank."""
@@ -636,17 +641,28 @@ class DeepInferBackend(InferenceBackend):
         )
         if self.serves_images():
             phase_start = time.monotonic()
-            try:
-                for side in self.WARMUP_IMAGE_SIDES:
-                    await asyncio.gather(*(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)))
-            except BackendError as error:
-                if not self._is_pd:
-                    raise
-                # under P/D the image requests go through a handoff: one that fails here would fail every image request,
-                # so images are turned off and the warm-up goes on, the prefix cache's phase included
+            error = None
+            for side in self.WARMUP_IMAGE_SIDES:
+                # every prompt rank's request runs to its end, so none is left running into the next phase
+                list_results = await asyncio.gather(
+                    *(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)), return_exceptions=True
+                )
+                error = next((result for result in list_results if isinstance(result, Exception)), None)
+                if error is not None:
+                    break
+            if error is not None and not self._is_pd:
+                raise error
+            if isinstance(error, BackendError):
+                # under P/D the image requests go through a handoff: one the engine fails here would fail every image
+                # request, so images are turned off and the warm-up goes on, the prefix cache's phase included
                 self._is_completion_taking_images = False
-                self._warmup_report.detail = f"images turned off: the image warm-up failed under P/D: {error}"
+                self._add_warmup_detail(f"images turned off: the image warm-up failed under P/D: {error}")
                 logging.getLogger(self.LOGGER_NAME).warning(json.dumps({"warmup": "image", "failed": str(error), "images": "off"}))
+            elif error is not None:
+                # another failure is the warm-up's own (a missing PIL, say), not the engine's: images stay on, the
+                # warm-up goes on, and the report says what happened
+                self._add_warmup_detail(f"the image warm-up failed under P/D: {type(error).__name__}: {error}")
+                logging.getLogger(self.LOGGER_NAME).warning(json.dumps({"warmup": "image", "failed": f"{type(error).__name__}: {error}"}))
             else:
                 logging.getLogger(self.LOGGER_NAME).info(
                     json.dumps(
