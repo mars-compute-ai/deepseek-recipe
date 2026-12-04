@@ -28,8 +28,9 @@ class GenerationRequest:
         system_fingerprint: the serving setup's fingerprint, sent with the answer's first chunk
         output_constraint: the constraint to decode under when the protocol conversion sets none
             (Messages `output_config.format`); `inference_options.output_constraint` otherwise
-        sampling_adjustments: Chat's `logit_bias` ({token id: bias}), `presence_penalty` and `frequency_penalty`,
-            only those set to something other than nothing or zero, and only for a backend that applies them
+        sampling_adjustments: Chat's `presence_penalty` and `frequency_penalty`, only those set to something other
+            than zero, and only for a backend that applies them; `logit_bias` is never among them, as DeepSeek's API
+            ignores it
         tool_call_grammar: the EBNF the answer after the thinking block must follow when thinking mode forces a tool
             call (`forced_tools`); it takes the place of any other constraint
     """
@@ -96,13 +97,9 @@ class InferenceBackend:
         return False
 
     def serves_sampling_adjustments(self) -> bool:
-        """Whether the backend applies `logit_bias`, `presence_penalty` and `frequency_penalty`; otherwise the service
-        refuses a non-empty `logit_bias` and a non-zero penalty with a 400 naming the parameter."""
+        """Whether the backend applies `presence_penalty` and `frequency_penalty`; otherwise the service refuses a
+        non-zero penalty with a 400 naming the parameter."""
         return False
-
-    def vocab_size(self) -> int | None:
-        """The model's vocabulary size, which bounds a `logit_bias` token id, or None when unknown."""
-        return None
 
     async def flush_cache(self) -> int:
         """Drop every cached prefix.
@@ -128,11 +125,9 @@ class MockBackend(InferenceBackend):
         tokenizer: Tokenizer,
         token_interval_seconds: float,
         is_serving_sampling_adjustments: bool = False,
-        vocab_size: int | None = None,
     ) -> None:
         self._token_interval_seconds = token_interval_seconds
         self._is_serving_sampling_adjustments = is_serving_sampling_adjustments
-        self._vocab_size = vocab_size
         self._list_answer_ids = tokenizer.encode(self.MOCK_ANSWER)
         self._list_thinking_end_ids = tokenizer.encode("</think>")
 
@@ -151,9 +146,6 @@ class MockBackend(InferenceBackend):
     def serves_sampling_adjustments(self) -> bool:
         """As the test sets it; the mock's answer does not change either way."""
         return self._is_serving_sampling_adjustments
-
-    def vocab_size(self) -> int | None:
-        return self._vocab_size
 
     async def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
         """Stream the fixed answer within the request's output budget.
