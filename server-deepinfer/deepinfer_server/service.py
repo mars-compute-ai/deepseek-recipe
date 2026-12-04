@@ -621,11 +621,28 @@ class Service:
                 if done is not None:
                     yield f"data: {done}\n\n"
             else:
-                yield response.to_json()
+                yield self._with_thinking_tokens(prepared, response.to_json())
         finally:
             with CancelScope(shield=True):
                 await inference.aclose()
             processor.close()
+
+    def _with_thinking_tokens(self, prepared: PreparedRequest, text: str) -> str:
+        """A Messages body in thinking mode with `usage.output_tokens_details.thinking_tokens`, as DeepSeek's API has.
+
+        The recipe's Messages usage has no thinking count. It is counted as the recipe counts Chat
+        `reasoning_tokens`: the thinking text encoded without special tokens. Other bodies pass unchanged.
+        """
+        if not prepared.protocol.is_anthropic or not prepared.conversation_request.conversation.thinking_mode:
+            return text
+        map_body = json.loads(text)
+        thinking_tokens = sum(
+            len(self._tokenizer.encode(block["thinking"]))
+            for block in map_body.get("content") or []
+            if block.get("type") == "thinking"
+        )
+        map_body["usage"]["output_tokens_details"] = {"thinking_tokens": thinking_tokens}
+        return json.dumps(map_body, ensure_ascii=False, separators=(",", ":"))
 
     def _body_error(self, message: str, body: bytes) -> ServiceError:
         """The rejection of a body the recipe could not read into its request type.

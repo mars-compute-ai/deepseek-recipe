@@ -92,3 +92,28 @@ def test_body_locator_paths_and_positions() -> None:
     [found_y] = BodyLocator(body).find("yé")
     assert (found_y.path, found_y.line, found_y.column) == ("c", 3, len('  "c": "y\\u00e9"'))
     assert BodyLocator(b"{not json").find("x") == []
+
+
+@pytest.mark.parametrize(
+    "map_thinking",
+    [{"output_config": {"effort": "medium"}}, {}, {"thinking": {"type": "enabled", "budget_tokens": 1024}}],
+    ids=["effort", "default", "enabled"],
+)
+def test_messages_thinking_usage_counts_thinking_tokens(backend, map_thinking: dict) -> None:
+    """In thinking mode, Messages usage carries output_tokens_details.thinking_tokens: the thinking text's tokens
+    (vendor case 2.3-messages-effort-alias-medium: this text is 18 tokens there and here)."""
+    body = {"model": MODEL, "max_tokens": 4096, "messages": [{"role": "user", "content": QUESTION}], **map_thinking}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    usage = response.json()["usage"]
+    assert usage["output_tokens_details"] == {"thinking_tokens": 18}
+    assert list(usage) == ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens",
+                           "service_tier", "output_tokens_details"]
+
+
+def test_messages_usage_without_thinking_has_no_details(backend) -> None:
+    body = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": QUESTION}],
+            "thinking": {"type": "disabled"}}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    assert "output_tokens_details" not in response.json()["usage"]
