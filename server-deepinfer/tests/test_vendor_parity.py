@@ -117,3 +117,15 @@ def test_messages_usage_without_thinking_has_no_details(backend) -> None:
     response = make_client(backend).post(MAP_PATHS["messages"], json=body)
     assert response.status_code == 200, response.text
     assert "output_tokens_details" not in response.json()["usage"]
+
+
+def test_chat_developer_message_is_a_system_message(backend) -> None:
+    """Chat `developer` is read as `system`, as DeepSeek's API does (vendor case 2.9-chat-developer-role)."""
+    list_token_ids = []
+    for role in ["system", "developer"]:
+        body = {"model": MODEL, "max_tokens": 64, "thinking": {"type": "disabled"},
+                "messages": [{"role": role, "content": "Answer in one word."}, {"role": "user", "content": "Hi"}]}
+        response = make_client(backend).post(MAP_PATHS["chat_completions"], json=body)
+        assert response.status_code == 200, response.text
+        list_token_ids.append(backend.list_requests[-1].list_token_ids)
+    assert list_token_ids[0] == list_token_ids[1]

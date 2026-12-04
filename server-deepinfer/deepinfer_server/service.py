@@ -519,6 +519,8 @@ class Service:
         What the backend cannot serve is refused here with a 400, before any image is fetched
         and before the response starts, rather than dropped or failed mid-stream.
         """
+        if protocol.name == "chat_completions":
+            body = self._developer_as_system(body)
         try:
             protocol_request = protocol.request_type(body)
         except ValueError as error:
@@ -643,6 +645,29 @@ class Service:
         )
         map_body["usage"]["output_tokens_details"] = {"thinking_tokens": thinking_tokens}
         return json.dumps(map_body, ensure_ascii=False, separators=(",", ":"))
+
+    @staticmethod
+    def _developer_as_system(body: bytes) -> bytes:
+        """The Chat body with each `developer` message made a `system` message, as DeepSeek's API reads it.
+
+        The recipe's Chat request knows no developer role and rejects it; its Responses request already reads a
+        developer message as a system one. A body without such a message, or that is not JSON, passes unchanged.
+        """
+        if b'"developer"' not in body:
+            return body
+        try:
+            map_body = json.loads(body)
+        except ValueError:
+            return body
+        list_messages = map_body.get("messages") if isinstance(map_body, dict) else None
+        if not isinstance(list_messages, list):
+            return body
+        is_changed = False
+        for message in list_messages:
+            if isinstance(message, dict) and message.get("role") == "developer":
+                message["role"] = "system"
+                is_changed = True
+        return json.dumps(map_body, ensure_ascii=False).encode() if is_changed else body
 
     def _body_error(self, message: str, body: bytes) -> ServiceError:
         """The rejection of a body the recipe could not read into its request type.
