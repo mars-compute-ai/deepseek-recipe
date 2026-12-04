@@ -2,6 +2,7 @@
 for over two hours on manifold after a prompt rank died, with /health already reporting the failure)."""
 
 import asyncio
+import json
 import multiprocessing
 import os
 import signal
@@ -18,6 +19,7 @@ from deepinfer_server.engine_rank import PrefillEvent
 from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.engine_rank import RankStatus
 from deepinfer_server.engine_rank import TokenEvent
+from deepinfer_server.service import Service
 from test_guards import CONTEXT_LIMIT
 from test_guards import MAP_PATHS
 from test_guards import MODEL
@@ -72,14 +74,11 @@ def chat_in_thread(client, stream: bool) -> tuple[threading.Thread, dict]:
     body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "stream": stream}
 
     def run() -> None:
-        # the headers (and a non-streamed body's keep-alive newlines) leave at once, so a backend error afterwards
-        # cuts the response off; TestClient re-raises it, uvicorn closes the connection
+        # the headers wait for the first token: a body the rank failure ends gets a 500, a stream that had its token
+        # ends with the protocol's error
         started = time.monotonic()
-        try:
-            response = client.post(MAP_PATHS["chat_completions"], json=body)
-            result.update(status=response.status_code, text=response.text)
-        except BackendError as error:
-            result.update(error=str(error))
+        response = client.post(MAP_PATHS["chat_completions"], json=body)
+        result.update(status=response.status_code, text=response.text)
         result["seconds"] = time.monotonic() - started
 
     thread = threading.Thread(target=run, daemon=True)
@@ -102,7 +101,15 @@ def test_reported_failure_ends_requests_in_flight(backend: DeepInferBackend, str
     for thread, result in list_calls:
         thread.join(ENDED_WITHIN_SECONDS)
         assert not thread.is_alive(), "a request still waits after the rank failed"
-        assert "prompt rank 0 failed" in result.get("error", ""), result
+        if stream:
+            # the rank sent a token, so the headers have gone: the stream ends with an error chunk and [DONE]
+            assert result.get("status") == 200, result
+            list_data = [block.removeprefix("data: ") for block in result["text"].split("\n\n") if block.startswith("data: ")]
+            assert json.loads(list_data[-2])["error"]["message"] == Service.ENGINE_FAILED_MESSAGE
+            assert list_data[-1] == "[DONE]"
+        else:
+            assert result.get("status") == 500, result
+            assert json.loads(result["text"])["error"]["message"] == Service.ENGINE_FAILED_MESSAGE
     assert not backend._map_streams
     assert backend.failure() is not None and "rank 0 failed" in backend.failure()
 
@@ -115,7 +122,7 @@ def test_silently_dead_rank_is_noticed(backend: DeepInferBackend) -> None:
     os.kill(backend._list_processes[0].pid, signal.SIGKILL)
     thread.join(ENDED_WITHIN_SECONDS)
     assert not thread.is_alive(), "the request still waits after its rank was killed"
-    assert "exit code -9" in result.get("error", ""), result
+    assert result.get("status") == 500, result
     assert "exit code -9" in backend.failure()
     assert client.get("/health").status_code != 200
 

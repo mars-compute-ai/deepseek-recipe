@@ -866,30 +866,25 @@ def test_an_image_before_the_ranks_report_is_a_503(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize("is_logprobs", [False, True], ids=["plain", "logprobs"])
 @pytest.mark.parametrize("is_stream", [False, True], ids=["body", "stream"])
-def test_a_rejected_handoff_ends_its_response_without_tokens(
+def test_a_rejected_handoff_is_a_503(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, is_stream: bool, is_logprobs: bool
 ) -> None:
-    """What a client sees when the completion rank rejects the handoff: the 200 and its headers have already gone out,
-    no token was sent (under P/D the first token the client sees is the completion rank's admission), and the body
-    ends without a final chunk or a complete JSON body. The next request is served."""
+    """What a client sees when the completion rank rejects the handoff: no token was sent (under P/D the first token
+    the client sees is the completion rank's admission), so the headers have not gone either, and the request gets a
+    503 a retry may get past, at once, rather than a 200 with an empty body."""
     monkeypatch.setenv(ADDED_DIR_ENV, str(tmp_path))
     monkeypatch.setenv(ORDER_ENV, "logprobs_first")
     monkeypatch.setenv(PD_REJECT_ENV, "1")
     backend = start_backend(monkeypatch, stand_in_pd_rank, is_pd=True)
     try:
         client = make_client(backend)
-        try:
-            map_logprobs = {"logprobs": True, "top_logprobs": 2} if is_logprobs else {}
-            start = time.monotonic()
-            response = client.post("/v1/chat/completions", json={**CHAT_BASE, "stream": is_stream, **map_logprobs})
-        except BackendError as error:
-            # the TestClient re-raises what ends the response; a real client sees the connection close
-            assert "ADD_REFUSED" in str(error)
-            # the prompt rank's log probabilities wait for no admitted token: the end is released at once
-            assert time.monotonic() - start < DeepInferBackend.HANDOFF_LOGPROBS_TIMEOUT_SECONDS / 3
-        else:
-            assert response.status_code == 200
-            assert '"content"' not in response.text and "[DONE]" not in response.text
+        map_logprobs = {"logprobs": True, "top_logprobs": 2} if is_logprobs else {}
+        start = time.monotonic()
+        response = client.post("/v1/chat/completions", json={**CHAT_BASE, "stream": is_stream, **map_logprobs})
+        assert response.status_code == 503, response.text
+        assert response.json()["error"]["type"] == "overloaded_error"
+        # the prompt rank's log probabilities wait for no admitted token: the end is released at once
+        assert time.monotonic() - start < DeepInferBackend.HANDOFF_LOGPROBS_TIMEOUT_SECONDS / 3
     finally:
         for process in backend._list_processes:
             process.kill()
