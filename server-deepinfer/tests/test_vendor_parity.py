@@ -422,6 +422,65 @@ def test_messages_any_without_tools_forces_nothing(backend) -> None:
     assert backend.list_requests[-1].tool_call_grammar is None
 
 
+
+def test_messages_any_stream_calls_a_tool(backend) -> None:
+    """The forced call of Messages `any` without thinking, streamed: a `tool_use` block and stop reason, no error."""
+    body = {**MESSAGES_ANY_BODY, "stream": True, "tool_choice": {"type": "any"}}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    assert backend.list_requests[-1].tool_call_grammar is not None
+    assert '"type":"tool_use"' in response.text
+    assert '"stop_reason":"tool_use"' in response.text
+    assert '"type":"error"' not in response.text
+
+
+def test_messages_any_grammar_reaches_deepinfer_sampling_from_the_first_token(backend) -> None:
+    """Without a thinking block the DeepInfer backend decodes under the tool-call grammar from the first token: no
+    trigger token."""
+    response = make_client(backend).post(MAP_PATHS["messages"], json={**MESSAGES_ANY_BODY, "tool_choice": {"type": "any"}})
+    assert response.status_code == 200, response.text
+    request = backend.list_requests[-1]
+    stand_in = types.SimpleNamespace(**{name: getattr(DeepInferBackend, name) for name in
+                                        ("TEMPERATURE_DEFAULT", "TOP_P_DEFAULT", "MAP_SCHEMA_TYPES", "SCHEMA_ANY_JSON")},
+                                     _list_thinking_end_ids=[2])
+    map_sampling = DeepInferBackend._sampling_arguments(stand_in, request)
+    assert map_sampling["so_args"] == {"schema_type": "ebnf", "schema": request.tool_call_grammar}
+
+
+def test_messages_any_with_a_format_answers_the_call(backend) -> None:
+    """Messages `any` without thinking and with output_config.format: the answer is the call, so the request carries
+    the grammar and no format constraint of the service's."""
+    body = {**MESSAGES_ANY_BODY, "tool_choice": {"type": "any"},
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    request = backend.list_requests[-1]
+    assert request.tool_call_grammar is not None
+    assert request.output_constraint is None
+    assert response.json()["stop_reason"] == "tool_use"
+
+
+@pytest.mark.parametrize(
+    ("map_body", "is_forced"),
+    [
+        ({"tools": MESSAGES_TOOLS, "tool_choice": {"type": "any"}}, True),
+        ({"tools": [{**MESSAGES_TOOLS[0], "type": "custom"}], "tool_choice": {"type": "any"}}, True),
+        ({"tools": MESSAGES_TOOLS, "tool_choice": {"type": "auto"}}, False),
+        ({"tools": MESSAGES_TOOLS, "tool_choice": {"type": "tool", "name": "get_time"}}, False),
+        ({"tools": MESSAGES_TOOLS}, False),
+        ({"tools": [*MESSAGES_TOOLS, {"type": "web_search_20250305", "name": "web_search"}],
+          "tool_choice": {"type": "any"}}, False),
+    ],
+    ids=["any", "custom_tool", "auto", "named", "no_choice", "server_tool"],
+)
+def test_which_messages_bodies_force_any(map_body, is_forced) -> None:
+    """Only `any` over client tools alone is forced: a call cannot name a server tool. The body is kept as it came."""
+    body = json.dumps({"model": MODEL, "messages": [], **map_body}).encode()
+    forced = ForcedToolChoice.from_messages_any(body)
+    assert (forced is not None) == is_forced
+    if forced is not None:
+        assert forced.body == body
+
 def test_responses_required_with_another_kind_of_tool_keeps_the_refusal(backend) -> None:
     """Responses `required` with a tool a forced call could not name: the recipe's 400 stands."""
     tools = [*RESPONSES_TOOLS, {"type": "web_search"}]
