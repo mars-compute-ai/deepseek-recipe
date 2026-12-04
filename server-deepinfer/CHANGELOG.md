@@ -27,6 +27,8 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   400 `Failed to parse the request body as JSON: <path>: expected value at …`. Of the vendor's 76-request scan, 75
   match; the one left is the `at '': ` before a schema error's reason. A body over 1 MiB is not searched for its
   fault and keeps the 400. (#26)
+- **A missing field inside a message is named at that message**, at the end of its reading, where it was named at the
+  body's root; and a non-text reminder content that is a scalar is positioned after it, as serde does. (#29)
 - **A field given twice is a 422**, ``duplicate field `<key>` ``, on the objects where DeepSeek's API was seen to
   refuse one: the body, `thinking`, `stream_options`, a tool and its `function`, a Chat message and its tool calls, a
   Messages message, `metadata` and Responses `reasoning`. It was read with its last value. Elsewhere (content and
@@ -62,9 +64,10 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   - The first message at fault is reported, a reminder's fields before its placement, and a tool call's pairing
     before either.
   - Responses takes no reminder, as the vendor's: an untyped item of an unknown role is a 422 at `input`, and a typed
-    `message` item of an unknown role (any role that is not one of its four names, a number included) is dropped.
-    A request left with no input item gets 400 `Input items array must not be empty`, where the vendor serves an
-    empty prompt. (#26)
+    `message` item of an unknown role is dropped. (#26) Any role that is not one of its four names counts, a number
+    included, and an untyped item whose role is a number or null is a 422 at `input` too.
+    The vendor checks the input is not empty before it drops, so an input of dropped items only is served too: as an
+    empty prompt, or with only its instructions. (#29)
 
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
   the model thinks, then must call an allowed tool, as on DeepSeek's API. It was refused with a 400 "Thinking mode does

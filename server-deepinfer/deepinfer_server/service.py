@@ -12,6 +12,7 @@ from anyio import CancelScope
 from deepseek_recipe import CalcResizeError
 from deepseek_recipe import ChatCompletionRequest
 from deepseek_recipe import ChatCompletionResponse
+from deepseek_recipe import Conversation
 from deepseek_recipe import ConversionError
 from deepseek_recipe import ConversionOptions
 from deepseek_recipe import DeepseekV41Encoding
@@ -550,7 +551,9 @@ class Service:
                 # serde stops at the duplicate, having read the first copy of each key above it: a fault the recipe
                 # finds in a later copy is never reached, so it reads the first copies, as the walk placed them
                 body = json.dumps(json.loads(body_sent, object_pairs_hook=BodyErrors.first_values)).encode()
-        body = self._recipe_body(protocol, body)
+        # drawn for each request, so no input a client sends can pass for it
+        empty_marker = f"{self.EMPTY_INPUT_MARKER}-{uuid.uuid4().hex}"
+        body = self._recipe_body(protocol, body, empty_marker)
         list_reminder_messages = self._reminder_messages(protocol, body)
         map_reminder_contents: dict[str, str] = {}
         if protocol.is_anthropic and list_reminder_messages is not None:
@@ -615,6 +618,8 @@ class Service:
         prompt_conversation = converted.conversation
         if map_reminder_contents:
             prompt_conversation = LatestReminders.restore(prompt_conversation, map_reminder_contents)
+        if protocol.name == "responses":
+            prompt_conversation = self._prompt_without_marker(prompt_conversation, empty_marker)
         rendered = self._encoding.render_conversation(prompt_conversation)
         if rendered.image_sources and not self._backend.serves_images():
             if not self._backend.is_ready():
@@ -800,24 +805,29 @@ class Service:
             raise ServiceError(error.message, self.STATUS_UNPROCESSABLE, "invalid_request_error", code="invalid_request_error")
         raise ServiceError(error.message, self.STATUS_BAD_REQUEST, "invalid_request_error", code="invalid_request_error")
 
-    def _recipe_body(self, protocol: Protocol, body: bytes) -> bytes:
+    def _recipe_body(self, protocol: Protocol, body: bytes, empty_marker: str = "") -> bytes:
         """The body as the recipe reads it: on Chat, with developer messages made system messages; on Responses,
-        without the typed message items of a role DeepSeek's API does not know, which it drops."""
+        without the typed message items of a role DeepSeek's API does not know, which it drops. `empty_marker` is the
+        text of the placeholder an input left empty gets (`_without_unknown_role_items`)."""
         if protocol.name == "chat_completions":
             return self._developer_as_system(body)
         if protocol.name == "responses":
-            return self._without_unknown_role_items(body)
+            return self._without_unknown_role_items(body, empty_marker or self.EMPTY_INPUT_MARKER)
         return body
 
     SET_RESPONSES_ROLES = {"user", "assistant", "system", "developer"}
+    EMPTY_INPUT_MARKER = "\x00deepinfer-empty-input"
 
     @classmethod
-    def _without_unknown_role_items(cls, body: bytes) -> bytes:
+    def _without_unknown_role_items(cls, body: bytes, empty_marker: str) -> bytes:
         """The Responses body without its `"type": "message"` items of an unknown role.
 
         DeepSeek's API drops such an item without an error (third probe: `latest_reminder` or `narrator`, typed, gives
         the token count of the request without it; fourth probe: a role of 1 too), while an untyped item of an unknown
-        role is a 422.
+        role is a 422. It checks that the input is not empty before it drops, so an input of dropped items only is
+        served as an empty prompt (fourth probe, 2a and 2d: 3 input tokens; 2b, with instructions: 7). The recipe
+        refuses an empty input, so such a body keeps only its instructions when it has some, and otherwise an input
+        of `empty_marker`, the one user message `_prompt_without_marker` takes out again before rendering.
         """
         if b'"message"' not in body:
             return body
@@ -835,8 +845,35 @@ class Service:
         ]
         if len(list_kept) == len(list_input):
             return body
-        map_body["input"] = list_kept
+        if list_kept or not list_input:
+            map_body["input"] = list_kept
+        elif isinstance(map_body.get("instructions"), str) and map_body["instructions"]:
+            del map_body["input"]
+        else:
+            map_body["input"] = empty_marker
         return json.dumps(map_body).encode()
+
+    @staticmethod
+    def _prompt_without_marker(conversation: Conversation, empty_marker: str) -> Conversation:
+        """The conversation without the user message that stands for an input left empty, as `restore` rebuilds one."""
+        list_messages = [m for m in conversation.messages if not (m.role == "user" and m.content == empty_marker)]
+        if len(list_messages) == len(conversation.messages):
+            return conversation
+        map_format = {}
+        if conversation.response_schema is not None:
+            map_format["response_schema"] = conversation.response_schema
+        elif conversation.response_regex is not None:
+            map_format["response_regex"] = conversation.response_regex
+        elif conversation.response_format == "json_object":
+            map_format["response_format"] = "json_object"
+        return Conversation(
+            list_messages,
+            thinking_mode=conversation.thinking_mode,
+            tools=conversation.tools,
+            tool_choice=conversation.tool_choice,
+            reasoning_effort=conversation.reasoning_effort,
+            **map_format,
+        )
 
     def _body_error(self, protocol: Protocol, message: str, body: bytes, body_sent: bytes) -> ServiceError:
         """The rejection of a body the recipe could not read into its request type.
