@@ -550,9 +550,16 @@ class Service:
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
             raise self._first_body_error(protocol, str(error), body, body_sent, list_reminder_messages) from error
-        if list_reminder_messages is not None:
-            # after deserialization, whose errors DeepSeek's API reports first
-            self._check_reminders(protocol, list_reminder_messages, body_sent)
+        if protocol.is_anthropic and list_reminder_messages is not None:
+            # a reminder that is not text is a deserialization error, which DeepSeek's API reports before the rest
+            reminder_type_error = LatestReminders(True).type_error(list_reminder_messages, body_sent)
+            if reminder_type_error is not None:
+                raise ServiceError(
+                    reminder_type_error.message,
+                    self.STATUS_UNPROCESSABLE,
+                    "invalid_request_error",
+                    code="invalid_request_error",
+                )
         model = protocol_request.model
         map_body = self._fields_checked_here(protocol, body)
         options_conversion = self._options if protocol.name == "chat_completions" else self._options_filled
@@ -583,6 +590,10 @@ class Service:
                 "invalid_request_error",
                 param=param,
             )
+        if list_reminder_messages is not None:
+            # after the conversion, whose errors (a reminder between a tool call and its result breaks the pairing)
+            # DeepSeek's API reports first
+            self._check_reminders(protocol, list_reminder_messages, body_sent)
         prompt_conversation = converted.conversation
         if map_reminder_contents:
             prompt_conversation = LatestReminders.restore(prompt_conversation, map_reminder_contents)
@@ -758,8 +769,41 @@ class Service:
         raise ServiceError(error.message, self.STATUS_BAD_REQUEST, "invalid_request_error", code="invalid_request_error")
 
     def _recipe_body(self, protocol: Protocol, body: bytes) -> bytes:
-        """The body as the recipe reads it: on Chat, with developer messages made system messages."""
-        return self._developer_as_system(body) if protocol.name == "chat_completions" else body
+        """The body as the recipe reads it: on Chat, with developer messages made system messages; on Responses,
+        without the typed message items of a role DeepSeek's API does not know, which it drops."""
+        if protocol.name == "chat_completions":
+            return self._developer_as_system(body)
+        if protocol.name == "responses":
+            return self._without_unknown_role_items(body)
+        return body
+
+    SET_RESPONSES_ROLES = {"user", "assistant", "system", "developer"}
+
+    @classmethod
+    def _without_unknown_role_items(cls, body: bytes) -> bytes:
+        """The Responses body without its `"type": "message"` items of an unknown role.
+
+        DeepSeek's API drops such an item without an error (third probe: `latest_reminder` or `narrator`, typed, gives
+        the token count of the request without it), while an untyped item of an unknown role is a 422.
+        """
+        if b'"message"' not in body:
+            return body
+        try:
+            map_body = json.loads(body)
+        except (ValueError, RecursionError):
+            return body
+        list_input = map_body.get("input") if isinstance(map_body, dict) else None
+        if not isinstance(list_input, list):
+            return body
+        list_kept = [
+            item for item in list_input
+            if not (isinstance(item, dict) and item.get("type") == "message" and isinstance(item.get("role"), str)
+                    and item["role"] not in cls.SET_RESPONSES_ROLES)
+        ]
+        if len(list_kept) == len(list_input):
+            return body
+        map_body["input"] = list_kept
+        return json.dumps(map_body).encode()
 
     def _body_error(self, protocol: Protocol, message: str, body: bytes, body_sent: bytes) -> ServiceError:
         """The rejection of a body the recipe could not read into its request type.
@@ -786,6 +830,13 @@ class Service:
         found = self._value_at_fault(protocol, message, match.group(2), body_sent)
         if found is None:
             return ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error")
+        if protocol.name == "responses" and found.path.startswith("input["):
+            # input is a string or a list of items, which serde reads whole: the vendor names `input`, at its end
+            locator = BodyLocator(body_sent)
+            _, end = locator.span(["input"])
+            end = locator.after_field(end)
+            line, column = locator.line_column(end)
+            found = StringValue(path="input", value=found.value, line=line, column=column, start=found.start, end=end)
         path = "" if found.path == "." else f"{found.path}: "
         detail = match.group(1)
         if protocol.name == "chat_completions" and self.RE_CHAT_ROLE_PATH.match(found.path):

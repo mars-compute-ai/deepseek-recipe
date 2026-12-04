@@ -102,6 +102,12 @@ class BodyLocator:
             return self._skip(index + 1)
         return index + 1 if self._text[index] in "]}" else index
 
+    def after_field(self, index: int) -> int:
+        """Where serde stands after a field it read whole: past the value, and past the object's `}` when the field
+        was the object's last; a `,` after the value is not read yet."""
+        following = self._skip(index)
+        return following + 1 if following < len(self._text) and self._text[following] == "}" else index
+
     def line_column(self, index: int) -> tuple[int, int]:
         """serde_json's line and column of the decoded body's `index`: the bytes read on that line before it."""
         consumed = self._text[:index]

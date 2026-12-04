@@ -219,3 +219,38 @@ def test_a_user_message_that_looks_like_a_marker_stays_a_user_message(backend, c
         list_token_ids[index : index + len(list_reminder_ids)] == list_reminder_ids for index in range(len(list_token_ids))
     )
     assert num_reminders == 1
+
+
+def test_a_body_with_messages_given_twice_is_no_500(backend) -> None:
+    """json.loads keeps the last `messages`, a walk of the body meets the first: the reminder's 422 then goes without
+    a position rather than failing the request (f6a73b47's review of #26)."""
+    body = (
+        b'{"model": "' + MODEL.encode() + b'", "max_tokens": 8, "messages": [], '
+        b'"messages": [{"role": "latest_reminder", "content": 5}, {"role": "user", "content": "hi"}]}'
+    )
+    response = make_client(backend).post(MAP_PATHS["messages"], content=body, headers={"content-type": "application/json"})
+    assert response.status_code == 422, response.text
+    assert error_of(response)["message"].endswith("messages[0].content: invalid type: integer `5`, expected a string")
+
+
+def test_the_fields_of_a_reminder_come_before_its_placement(backend) -> None:
+    """One reminder with bad fields and no user message after it: the fields are reported (third probe, 3i and 3l)."""
+    list_messages = [{"role": "user", "content": QUESTION}, {"role": "latest_reminder", "content": "2026-12-04"}]
+    for protocol, path in [("chat_completions", "messages[1].content"), ("messages", "messages.1.content")]:
+        response = post(backend, protocol, list_messages)
+        assert response.status_code == 400
+        assert error_of(response)["message"].startswith(f"Invalid '{path}': latest_reminder must have at least 5")
+
+
+def test_a_typed_responses_item_of_an_unknown_role_is_dropped(backend) -> None:
+    """DeepSeek's Responses drops a `"type": "message"` item whose role it does not know, latest_reminder included:
+    the prompt is that of the request without it (third probe, 1d and 1h)."""
+    user = {"type": "message", "role": "user", "content": QUESTION}
+    list_token_ids = []
+    for list_input in ([user], [{"type": "message", "role": "latest_reminder", "content": REMINDER}, user],
+                       [{"type": "message", "role": "narrator", "content": REMINDER}, user]):
+        body = {"model": MODEL, "max_output_tokens": 20, "reasoning": {"effort": "none"}, "input": list_input}
+        response = make_client(backend).post(MAP_PATHS["responses"], json=body)
+        assert response.status_code == 200, response.text
+        list_token_ids.append(backend.list_requests[-1].list_token_ids)
+    assert list_token_ids[0] == list_token_ids[1] == list_token_ids[2]

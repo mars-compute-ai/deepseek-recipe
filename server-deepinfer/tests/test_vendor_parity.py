@@ -582,7 +582,8 @@ def test_a_body_the_request_type_cannot_read_gets_the_vendors_answer(backend, ca
     `Failed to deserialize the JSON body into the target type: <path>: <serde text> at line L column C`, or for a tag
     given a number the vendor's 400 `Failed to parse the request body as JSON: <path>: expected value at …`. The
     request is the vendor's, sent with the bytes it was sent with; it fails before the model name is read."""
-    body = case["body"].encode() if "body" in case else json.dumps(case["request"], ensure_ascii=False).encode()
+    request = dict(case["request"], model=MODEL) if case.get("served_model") else case.get("request")
+    body = case["body"].encode() if "body" in case else json.dumps(request, ensure_ascii=False).encode()
     response = post_raw(backend, MAP_VENDOR_PROTOCOLS[case["protocol"]], body)
     assert response.status_code == case["status"], response.text
     map_error = response.json()["error"]
@@ -613,9 +614,26 @@ def test_a_logit_bias_array_is_ignored(backend) -> None:
 
 
 def test_a_body_past_the_search_size_keeps_the_400(backend) -> None:
-    """A body over 4 MiB is not searched for its fault: it keeps the recipe's 400 rather than spending seconds."""
-    list_messages = [{"role": "user", "content": "x" * 1000} for _ in range(4500)] + [{"role": "user", "content": 123}]
+    """A body over 1 MiB is not searched for its fault: it keeps the recipe's 400 rather than spending seconds."""
+    list_messages = [{"role": "user", "content": "x" * 1000} for _ in range(1100)] + [{"role": "user", "content": 123}]
     body = json.dumps({"model": MODEL, "messages": list_messages}).encode()
     assert len(body) > BodyErrors.MAX_SEARCH_BYTES
     response = post_raw(backend, "chat_completions", body)
     assert response.status_code == 400, response.text
+
+
+@pytest.mark.parametrize(
+    ("protocol", "index_repeat", "path"),
+    [("chat_completions", 3, "messages[0]"), ("messages", 4, "messages[0].content")],
+    ids=["chat", "messages"],
+)
+def test_the_first_of_two_identical_faults_is_named(backend, protocol: str, index_repeat: int, path: str) -> None:
+    """serde stops at the first fault in body order, so the vendor names the first of two identical ones."""
+    list_messages = [{"role": "user", "content": 5}]
+    list_messages += [{"role": "assistant" if index % 2 else "user", "content": "x"} for index in range(1, index_repeat)]
+    list_messages.append({"role": "user", "content": 5})
+    body = json.dumps({"model": MODEL, "max_tokens": 8, "messages": list_messages}).encode()
+    response = post_raw(backend, protocol, body)
+    assert response.status_code == 422, response.text
+    message = response.json()["error"]["message"]
+    assert message.startswith(f"Failed to deserialize the JSON body into the target type: {path}: ")

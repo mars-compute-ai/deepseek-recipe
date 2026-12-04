@@ -73,16 +73,17 @@ class LatestReminders:
         error = self.type_error(list_messages, body)
         if error is not None:
             return error
+        # the first reminder at fault wins, and within one its fields are checked before its placement (third probe)
         for index, message in enumerate(list_messages):
             if not isinstance(message, dict) or message.get("role") != self.ROLE:
                 continue
-            following = list_messages[index + 1] if index + 1 < len(list_messages) else None
-            if not isinstance(following, dict) or following.get("role") != "user":
-                return ReminderError(self._placement_message(index))
             detail = self.field_error(message["content"])
             if detail is not None:
                 path = f"messages.{index}.content" if self._is_anthropic else f"messages[{index}].content"
                 return ReminderError(f"Invalid '{path}': {detail}{self.FORMAT_TAIL}")
+            following = list_messages[index + 1] if index + 1 < len(list_messages) else None
+            if not isinstance(following, dict) or following.get("role") != "user":
+                return ReminderError(self._placement_message(index))
         return None
 
     @classmethod
@@ -135,12 +136,13 @@ class LatestReminders:
     def _type_error(self, index: int, content, body: bytes) -> ReminderError:
         """The 422 of a Messages reminder whose content is not a string, positioned where serde_json reports an invalid
         type: the bytes read before the value."""
-        line, column = BodyLocator(body).value_start(["messages", index, "content"])
-        return ReminderError(
-            f"{self.BODY_ERROR_PREFIX}messages[{index}].content: invalid type: {self._serde_type(content)}, "
-            f"expected a string at line {line} column {column}",
-            is_body_error=True,
-        )
+        message = f"{self.BODY_ERROR_PREFIX}messages[{index}].content: invalid type: {self._serde_type(content)}, expected a string"
+        try:
+            line, column = BodyLocator(body).value_start(["messages", index, "content"])
+        except (ValueError, IndexError):
+            # a body the walk reads otherwise than json.loads did, such as one with a key given twice: no position
+            return ReminderError(message, is_body_error=True)
+        return ReminderError(f"{message} at line {line} column {column}", is_body_error=True)
 
     @staticmethod
     def _serde_type(value) -> str:

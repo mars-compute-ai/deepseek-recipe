@@ -60,8 +60,8 @@ class BodyErrors:
     # object that holds it
     MAP_WHOLE_FIELDS = {"chat_completions": {"stop", "tool_choice"}, "messages": {"system"}, "responses": set()}
     MAX_PARSES = 64
-    # past this a search costs seconds of a worker (about 2.5 s at 20 MB); such a body keeps the recipe's 400
-    MAX_SEARCH_BYTES = 4 << 20
+    # a search costs about a second of a worker per MB, the GIL held for part of it; a larger body keeps the 400
+    MAX_SEARCH_BYTES = 1 << 20
 
     def __init__(self, protocol_name: str, parse: Callable[[bytes], object]) -> None:
         """
@@ -134,8 +134,8 @@ class BodyErrors:
         """The path the vendor prints and the index its position is at, for a fault at `list_path`."""
         protocol = self._protocol_name
         if list_path and list_path[0] in self.MAP_WHOLE_FIELDS[protocol]:
-            _, end = locator.span([])
-            return list_path[:1], end
+            _, end = locator.span(list_path[:1])
+            return list_path[:1], locator.after_field(end)
         is_message = len(list_path) >= 2 and list_path[0] == "messages" and isinstance(list_path[1], int)
         if protocol == "chat_completions" and is_message and list_path[2:] != ["role"] and len(list_path) > 2:
             # a Chat message is an enum tagged by its role, read whole: list_path ends in "*", somewhere inside it
@@ -148,7 +148,7 @@ class BodyErrors:
         if protocol == "responses" and list_path[:1] == ["input"] and len(list_path) > 1:
             # input is a string or a list of items, read whole
             _, end = locator.span(["input"])
-            return ["input"], end
+            return ["input"], locator.after_field(end)
         start, end = locator.span(list_path)
         value = self._value(root, list_path)
         # serde reports a map or a sequence where something else was expected before reading it, a scalar after
@@ -166,10 +166,12 @@ class BodyErrors:
         return text
 
     def _locate(self, root, message: str) -> list | None:
-        """The path of the value the recipe's error is about: the deepest part whose removal changes the error.
+        """The path of the value the recipe's error is about, as serde meets it first in body order.
 
-        Each level is halved: the keys or items of the current value are split, and a removal that changes the error
-        holds the fault. A value none of whose parts changes it is the fault itself.
+        At each level the keys or items of the current value are searched for the shortest prefix that, with
+        everything after it removed, still draws the same error: serde reads in body order, so that prefix ends at the
+        first part at fault, even when the same fault occurs again later. A value whose parts can all go without
+        changing the error is the fault itself.
         """
         list_path: list = []
         node = root
@@ -177,11 +179,16 @@ class BodyErrors:
             list_keys = list(node) if isinstance(node, dict) else list(range(len(node)))
             if not list_keys or not self._is_changed(root, list_path, list_keys, message):
                 break
-            while len(list_keys) > 1:
-                half = list_keys[: len(list_keys) // 2]
-                list_keys = half if self._is_changed(root, list_path, half, message) else list_keys[len(half) :]
-            list_path.append(list_keys[0])
-            node = node[list_keys[0]]
+            # the error is unchanged with all the keys kept and changed with none: find the shortest prefix kept
+            low, high = 0, len(list_keys)
+            while high - low > 1:
+                middle = (low + high) // 2
+                if self._is_changed(root, list_path, list_keys[middle:], message):
+                    low = middle
+                else:
+                    high = middle
+            list_path.append(list_keys[high - 1])
+            node = node[list_keys[high - 1]]
         return list_path
 
     def _is_whole(self, list_path: list) -> bool:

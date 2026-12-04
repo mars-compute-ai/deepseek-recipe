@@ -1,5 +1,5 @@
 {
- "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines. EDGE- cases: 1b02675b's review of #26 (vendor_edge/), sent as Python's default json.dumps writes them (ASCII escapes).",
+ "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines. EDGE- cases: 1b02675b's review of #26 (vendor_edge/), sent as Python's default json.dumps writes them (ASCII escapes). P3- cases: the third probe (12-04 ~03:20Z); a case with served_model is sent with the served model name, since it fails after the model is read.",
  "cases": [
   {
    "case": "T-chat-assistant_tool_calls-dict",
@@ -1570,6 +1570,726 @@
    "status": 422,
    "message": "Failed to deserialize the JSON body into the target type: tools[0].function: invalid type: integer `5`, expected struct RequestFunctionObject at line 1 column 172",
    "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"type\": \"function\", \"function\": 5}]}"
+  },
+  {
+   "case": "P3-1a-responses-reminder-valid",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: unknown variant `latest_reminder`, expected one of `user`, `assistant`, `system`, `developer` at line 1 column 260",
+   "request": {
+    "model": "deepseek-flash",
+    "max_output_tokens": 20,
+    "reasoning": {
+     "effort": "none"
+    },
+    "input": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-1b-responses-reminder-bad-fields",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: unknown variant `latest_reminder`, expected one of `user`, `assistant`, `system`, `developer` at line 1 column 231",
+   "request": {
+    "model": "deepseek-flash",
+    "max_output_tokens": 20,
+    "reasoning": {
+     "effort": "none"
+    },
+    "input": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-1c-responses-reminder-last",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: unknown variant `latest_reminder`, expected one of `user`, `assistant`, `system`, `developer` at line 1 column 260",
+   "request": {
+    "model": "deepseek-flash",
+    "max_output_tokens": 20,
+    "reasoning": {
+     "effort": "none"
+    },
+    "input": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-2a-chat-reminder-between-tool_calls-and-tool",
+   "protocol": "chat",
+   "status": 400,
+   "message": "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (insufficient tool messages following tool_calls message)",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_date",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "2026-12-04"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_date",
+       "parameters": {
+        "type": "object",
+        "properties": {}
+       }
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-2c-chat-reminder-between-tool_calls-and-user-no-result",
+   "protocol": "chat",
+   "status": 400,
+   "message": "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (insufficient tool messages following tool_calls message)",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_date",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_date",
+       "parameters": {
+        "type": "object",
+        "properties": {}
+       }
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-2d-messages-reminder-between-tool_use-and-tool_result",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_1. Each `tool_use` block must have a corresponding `tool_result` block in the next message.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_date",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "2026-12-04"
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "get_date",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-2f-messages-reminder-before-tool_result-plus-text",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_1. Each `tool_use` block must have a corresponding `tool_result` block in the next message.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_date",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "2026-12-04"
+       },
+       {
+        "type": "text",
+        "text": "Thanks."
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "get_date",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3a-chat-bad-fields-0-and-3",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0].content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3b-chat-placement-0-and-3",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0]': a message with role 'latest_reminder' must be immediately followed by a message with role 'user'.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3c-chat-content-int-0-and-3",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 1 column 125",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 1
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "user",
+      "content": 2
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-3d-messages-bad-fields-0-and-3",
+   "protocol": "messages",
+   "status": 400,
+   "message": "Invalid 'messages.0.content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3e-messages-placement-0-and-3",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.0: a `latest_reminder` message must be immediately followed by a `user` message",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3f-messages-content-int-0-and-3",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].content: expected a string or a list at line 1 column 123",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 1
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "user",
+      "content": 2
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-3g-chat-placement-3-bad-fields-0",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0].content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3h-messages-placement-3-bad-fields-0",
+   "protocol": "messages",
+   "status": 400,
+   "message": "Invalid 'messages.0.content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3i-chat-bad-fields-0-placement-0-wrong",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[1].content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3j-chat-placement-0-bad-fields-3",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0]': a message with role 'latest_reminder' must be immediately followed by a message with role 'user'.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3k-messages-placement-0-bad-fields-3",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.0: a `latest_reminder` message must be immediately followed by a `user` message",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3l-messages-bad-fields-and-placement-same",
+   "protocol": "messages",
+   "status": 400,
+   "message": "Invalid 'messages.1.content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
   }
  ]
 }

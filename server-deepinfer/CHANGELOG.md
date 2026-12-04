@@ -25,7 +25,7 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   `system`. The position is where serde reports it. Type names follow the vendor's (`ThinkingOptions`,
   `MessageParam`, …). A tag given a number (`thinking.type`, Messages `role`, `reasoning.effort`) gets the vendor's
   400 `Failed to parse the request body as JSON: <path>: expected value at …`. Of the vendor's 76-request scan, 75
-  match; the one left is the `at '': ` before a schema error's reason. A body over 4 MiB is not searched for its
+  match; the one left is the `at '': ` before a schema error's reason. A body over 1 MiB is not searched for its
   fault and keeps the 400. A duplicate field is still accepted, where the vendor answers 422. (#26)
 - **Chat `logit_bias` given an array is ignored**, as DeepSeek's API ignores it: 200, where it was a 400. (#26)
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
@@ -50,7 +50,11 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   - A Messages reminder whose content is not text is a 422.
   - The Messages role error lists `latest_reminder`.
   - The supported languages are the nine DeepSeek's API knows, by these exact names: English, 中文, 日本語, 한국어,
-    Deutsch, العربية, हिन्दी, ไทย, Türkçe. (#26)
+    Deutsch, العربية, हिन्दी, ไทย, Türkçe.
+  - The first message at fault is reported, a reminder's fields before its placement, and a tool call's pairing
+    before either.
+  - Responses takes no reminder, as the vendor's: an untyped item of an unknown role is a 422 at `input`, and a typed
+    `message` item of an unknown role is dropped. (#26)
 
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
   the model thinks, then must call an allowed tool, as on DeepSeek's API. It was refused with a 400 "Thinking mode does
