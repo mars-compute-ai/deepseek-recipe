@@ -18,6 +18,10 @@ from dataclasses import dataclass
 from deepinfer_server.body_location import BodyLocator
 
 
+class _DuplicateKey(Exception):
+    """Ends a parse at the first object that gives a key twice."""
+
+
 @dataclass(frozen=True)
 class BodyError:
     """The vendor's answer to a body the recipe could not read.
@@ -104,6 +108,91 @@ class BodyErrors:
             return self._error(list_path, text, root, locator)
         except (ValueError, IndexError, KeyError, RecursionError):
             return None
+
+    @staticmethod
+    def has_duplicate_key(body: bytes) -> bool:
+        """Whether some object of the body gives a key twice: a cheap check, by the C parser, before the walk that
+        places it."""
+
+        def check(list_pairs: list) -> dict:
+            map_object = dict(list_pairs)
+            if len(map_object) != len(list_pairs):
+                raise _DuplicateKey
+            return map_object
+
+        try:
+            json.loads(body, object_pairs_hook=check)
+        except _DuplicateKey:
+            return True
+        except (ValueError, RecursionError):
+            return False
+        return False
+
+    def duplicate(self, body_sent: bytes) -> BodyError | None:
+        """The vendor's 422 for the first key the body gives twice in one object, or None when there is none.
+
+        serde rejects a field of a struct given twice, `duplicate field`, just after the second key. A key the struct
+        does not know is ignored, given twice or not, and a free-form object (a schema, `logit_bias`, a tool call's
+        input) is a map that keeps the last value; neither counts. Where serde reads the object whole (a message, a
+        field of several forms, Responses `input`), the fault is reported as any other there.
+        """
+        try:
+            root = json.loads(body_sent)
+        except (ValueError, RecursionError):
+            return None
+        baseline = self._outcome(root)
+        locator = BodyLocator(body_sent)
+        found = locator.first_duplicate(lambda list_path, key: self._is_field(root, list_path, key, baseline))
+        if found is None:
+            return None
+        list_path, key, end = found
+        text = f"duplicate field `{key}`"
+        try:
+            region = next(
+                (list_path[:length] for length in range(1, len(list_path) + 1) if self._is_whole(list_path[:length])),
+                None,
+            )
+            if region is None:
+                return self._data_error(self._path_text(list_path), text, locator, end)
+            if self._is_message(region):
+                _, end_message = locator.span(region)
+                if self._protocol_name == "chat_completions":
+                    return self._data_error(self._path_text(region), text, locator, locator.after_separator(end_message))
+                shown = [*region, "content"] if list_path[2:3] == ["content"] else region
+                return self._data_error(self._path_text(shown), text, locator, end_message)
+            _, end_field = locator.span(region[:1])
+            return self._data_error(self._path_text(region[:1]), text, locator, locator.after_field(end_field))
+        except (ValueError, IndexError, KeyError):
+            return None
+
+    # objects whose keys are data, not fields: JSON schemas, token biases, a tool call's input
+    SET_FREE_FORM_KEYS = {"parameters", "input_schema", "schema", "properties", "logit_bias"}
+
+    def _is_field(self, root, list_path: list, key: str, baseline: str) -> bool:
+        """Whether `key` of the object at `list_path` is a field the request type knows: whether a value it could
+        never take there changes the recipe's answer. A free-form object's keys never are."""
+        if any(step in self.SET_FREE_FORM_KEYS for step in list_path if isinstance(step, str)):
+            return False
+        is_tool_input = list_path[:1] == ["messages"] and list_path[2:3] == ["content"] and list_path[4:5] == ["input"]
+        if self._protocol_name == "messages" and is_tool_input:
+            return False
+        if self._num_parses >= self.MAX_PARSES:
+            return False
+        self._num_parses += 1
+        variant = copy.deepcopy(root)
+        holder = self._value(variant, list_path)
+        if not isinstance(holder, dict):
+            return False
+        holder[key] = [[[]]]
+        return self._outcome(variant) != baseline
+
+    def _outcome(self, value) -> str:
+        """The recipe's answer to a body: its error, or the empty string when it reads the body."""
+        try:
+            self._parse(json.dumps(value).encode())
+        except ValueError as error:
+            return str(error)
+        return ""
 
     def _error(self, list_path: list, text: str, root, locator: BodyLocator) -> BodyError:
         text = self._vendor_text(text)

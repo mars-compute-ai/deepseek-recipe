@@ -26,7 +26,10 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   `MessageParam`, …). A tag given a number (`thinking.type`, Messages `role`, `reasoning.effort`) gets the vendor's
   400 `Failed to parse the request body as JSON: <path>: expected value at …`. Of the vendor's 76-request scan, 75
   match; the one left is the `at '': ` before a schema error's reason. A body over 1 MiB is not searched for its
-  fault and keeps the 400. A duplicate field is still accepted, where the vendor answers 422. (#26)
+  fault and keeps the 400. (#26)
+- **A field given twice is a 422**, ``duplicate field `<key>` ``, as on DeepSeek's API, where it was read with its last
+  value. A key the request type does not know, and a key repeated inside a free-form object (a JSON schema,
+  `logit_bias`, a tool call's input), are still accepted, as serde accepts them. (#28)
 - **Chat `logit_bias` given an array is ignored**, as DeepSeek's API ignores it: 200, where it was a 400. (#26)
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the

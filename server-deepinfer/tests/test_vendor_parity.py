@@ -637,3 +637,46 @@ def test_the_first_of_two_identical_faults_is_named(backend, protocol: str, inde
     assert response.status_code == 422, response.text
     message = response.json()["error"]["message"]
     assert message.startswith(f"Failed to deserialize the JSON body into the target type: {path}: ")
+
+
+def duplicate_body(fields: str) -> bytes:
+    return ('{"model": "' + MODEL + '", "messages": [{"role": "user", "content": "hi"}], ' + fields + "}").encode()
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"foo": 1, "foo": 2',
+        '"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "type": "object"}}}]',
+        '"response_format": {"type": "json_schema", "json_schema": {"name": "o", "schema": {"type": "object", "type": "object"}}}',
+    ],
+    ids=["unknown_field", "tool_schema", "response_schema"],
+)
+def test_a_duplicate_serde_would_not_refuse_is_accepted(backend, fields: str) -> None:
+    """serde refuses a known struct field given twice; it ignores unknown fields and keeps the last key of a free-form
+    map such as a JSON schema."""
+    response = post_raw(backend, "chat_completions", duplicate_body(fields))
+    assert response.status_code == 200, response.text
+
+
+def test_a_duplicate_struct_field_is_named_with_its_object(backend) -> None:
+    body = duplicate_body('"thinking": {"type": "disabled", "type": "enabled"}')
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 422, response.text
+    column = body.rindex(b'"type"') + len(b'"type"')
+    assert response.json()["error"]["message"] == (
+        f"Failed to deserialize the JSON body into the target type: thinking: duplicate field `type` at line 1 column {column}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "fault"),
+    [('"temperature": "x", "seed": 1, "seed": 2', "temperature"), ('"seed": 1, "seed": 2, "temperature": "x"', "duplicate")],
+    ids=["type_error_first", "duplicate_first"],
+)
+def test_the_first_of_a_duplicate_and_a_type_error_is_reported(backend, fields: str, fault: str) -> None:
+    """serde meets the faults in body order and stops at the first."""
+    response = post_raw(backend, "chat_completions", duplicate_body(fields))
+    assert response.status_code == 422, response.text
+    message = response.json()["error"]["message"]
+    assert ("duplicate field `seed`" in message) == (fault == "duplicate")

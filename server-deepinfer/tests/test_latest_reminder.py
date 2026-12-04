@@ -222,15 +222,18 @@ def test_a_user_message_that_looks_like_a_marker_stays_a_user_message(backend, c
 
 
 def test_a_body_with_messages_given_twice_is_no_500(backend) -> None:
-    """json.loads keeps the last `messages`, a walk of the body meets the first: the reminder's 422 then goes without
-    a position rather than failing the request (f6a73b47's review of #26)."""
+    """json.loads keeps the last `messages`, a walk of the body meets the first: no 500 (f6a73b47's review of #26), and
+    since the duplicate field is found, the vendor's own answer to it."""
     body = (
         b'{"model": "' + MODEL.encode() + b'", "max_tokens": 8, "messages": [], '
         b'"messages": [{"role": "latest_reminder", "content": 5}, {"role": "user", "content": "hi"}]}'
     )
     response = make_client(backend).post(MAP_PATHS["messages"], content=body, headers={"content-type": "application/json"})
     assert response.status_code == 422, response.text
-    assert error_of(response)["message"].endswith("messages[0].content: invalid type: integer `5`, expected a string")
+    column = body.rindex(b'"messages"') + len(b'"messages"')
+    assert error_of(response)["message"] == (
+        f"Failed to deserialize the JSON body into the target type: duplicate field `messages` at line 1 column {column}"
+    )
 
 
 def test_the_fields_of_a_reminder_come_before_its_placement(backend) -> None:

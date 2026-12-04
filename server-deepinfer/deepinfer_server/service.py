@@ -535,6 +535,16 @@ class Service:
         and before the response starts, rather than dropped or failed mid-stream.
         """
         body_sent = body
+        # a key given twice: json.loads keeps the last, so the recipe never sees it; serde refuses it
+        duplicate_error = None
+        if BodyErrors.has_duplicate_key(body_sent):
+            answer = BodyErrors(protocol.name, lambda b: protocol.request_type(self._recipe_body(protocol, b))).duplicate(
+                body_sent
+            )
+            if answer is not None:
+                duplicate_error = ServiceError(
+                    answer.message, answer.status, "invalid_request_error", code="invalid_request_error"
+                )
         body = self._recipe_body(protocol, body)
         list_reminder_messages = self._reminder_messages(protocol, body)
         map_reminder_contents: dict[str, str] = {}
@@ -549,7 +559,10 @@ class Service:
             if self.RE_MEDIA_NOT_SERVED.search(str(error)):
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
-            raise self._first_body_error(protocol, str(error), body, body_sent, list_reminder_messages) from error
+            first_error = self._first_body_error(protocol, str(error), body, body_sent, list_reminder_messages)
+            raise self._earlier_error(duplicate_error, first_error) from error
+        if duplicate_error is not None:
+            raise duplicate_error
         if protocol.is_anthropic and list_reminder_messages is not None:
             # a reminder that is not text is a deserialization error, which DeepSeek's API reports before the rest
             reminder_type_error = LatestReminders(True).type_error(list_reminder_messages, body_sent)
@@ -753,6 +766,16 @@ class Service:
             # an error without a place (a body read two ways) cannot be ordered: the recipe's stands
             return error
         return ServiceError(reminder_error.message, self.STATUS_UNPROCESSABLE, "invalid_request_error", code="invalid_request_error")
+
+    def _earlier_error(self, first: ServiceError | None, second: ServiceError) -> ServiceError:
+        """Of two body errors, the one serde meets first in body order: the one with the earlier position."""
+        if first is None:
+            return second
+        position_first = self._error_position(str(first))
+        position_second = self._error_position(str(second))
+        if position_second is not None and position_first is not None and position_second < position_first:
+            return second
+        return first
 
     @classmethod
     def _error_position(cls, message: str) -> tuple[int, int] | None:
