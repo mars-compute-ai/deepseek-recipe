@@ -22,6 +22,13 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the
   vendor's case, not 166). This reverts #19. (#21)
 
+### Fixed
+
+- **Images are served under P/D again**, when every completion rank's engine reports that it takes image token ids
+  (DeepInfer 59c22ea). #17 had refused every image request under P/D with a 400. A handoff the completion engine
+  still rejects ends that request alone with an error, with a DeepInfer that reports rejections (`take_rejected`),
+  instead of failing the rank. (#25)
+
 ### Added
 
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:

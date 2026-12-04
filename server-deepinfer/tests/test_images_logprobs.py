@@ -235,6 +235,8 @@ class FakeEngine:
         self.list_aborted: list = []
         self.queue_steps: queue.Queue = queue.Queue()
         self.list_admitted: list = []
+        self.list_rejected: list = []
+        self.accepts_image_tokens = has_multimodal
         self.is_dropping = False
         self.list_self_aborts: list[str] = []
         self.stop = threading.Event()
@@ -264,6 +266,10 @@ class FakeEngine:
     def take_admitted(self) -> list:
         list_admitted, self.list_admitted = self.list_admitted, []
         return list_admitted
+
+    def take_rejected(self) -> list:
+        list_rejected, self.list_rejected = self.list_rejected, []
+        return list_rejected
 
     def clear_prefix_cache(self) -> int:
         return 0
@@ -415,12 +421,28 @@ def test_rank_ends_a_request_the_engine_aborts_on_its_own(run_rank) -> None:
     assert sum(isinstance(event, TokenEvent) and event.request_id == "r1" for event in harness.list_events) == 1
 
 
-def test_prompt_rank_refuses_images_it_would_hand_off(run_rank) -> None:
+def test_prompt_rank_encodes_images_it_hands_off(run_rank) -> None:
+    """Under P/D the prompt rank's vision encoder takes the images, as outside it; the completion engine takes the
+    image token ids of the handed-off prompt (DeepInfer 59c22ea), which the service checks before serving images."""
     harness = run_rank(role=EngineRank.ROLE_PROMPT)
     harness.inbox.put(add_command(decode_rank=0, list_image_bytes=[b"x"], list_image_sizes=[(546, 546)]))
-    list_events = harness.events(lambda event: isinstance(event, TokenEvent) and event.request_id == "r1")
-    assert list_events[-1].finish_reason == EngineRank.FINISH_ADD_REFUSED and "P/D" in list_events[-1].detail
-    assert harness.engine.list_added == []
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r1")
+    [added] = harness.engine.list_added
+    assert added["multi_modal_data"] == {"image_bytes": [b"x"], "image_sizes": [(546, 546)]}
+
+
+def test_completion_rank_ends_a_rejected_handoff_alone(run_rank) -> None:
+    """A handoff the completion engine rejects ends that request with ADD_REFUSED; the rank keeps stepping and admits
+    the next handoff (before DeepInfer's take_rejected, the engine raised and the rank failed)."""
+    harness = run_rank(role=EngineRank.ROLE_COMPLETION, has_multimodal=False)
+    harness.events(lambda event: isinstance(event, RankStatus))
+    harness.engine.list_rejected = [types.SimpleNamespace(request_id="bad", detail="a token id is out of range")]
+    list_events = harness.events(lambda event: isinstance(event, TokenEvent) and event.request_id == "bad")
+    [ended] = [event for event in list_events if isinstance(event, TokenEvent) and event.request_id == "bad"]
+    assert (ended.is_finished, ended.finish_reason) == (True, EngineRank.FINISH_ADD_REFUSED)
+    assert "out of range" in ended.detail
+    harness.engine.list_admitted = [types.SimpleNamespace(request_id="good", output_token_ids=[9], prompt_len=5)]
+    harness.events(lambda event: isinstance(event, TokenEvent) and event.request_id == "good")
 
 
 def test_rank_reads_log_probabilities_only_for_requests_that_ask(run_rank) -> None:
@@ -489,6 +511,7 @@ def test_completion_rank_marks_admitted_tokens_and_reads_log_probabilities_it_wa
 
 
 ADDED_DIR_ENV = "DEEPINFER_TEST_ADDED_DIR"
+PD_IMAGES_ENV = "STAND_IN_PD_IMAGES"
 ORDER_ENV = "DEEPINFER_TEST_HANDOFF_ORDER"
 FAIL_TOKEN_ENV = "DEEPINFER_TEST_FAIL_TOKEN"
 MAX_TOP_LOGPROBS_ENV = "DEEPINFER_TEST_MAX_TOP_LOGPROBS"
@@ -549,7 +572,17 @@ def stand_in_pd_rank(config: RankConfig, dp_rank: int, inbox, outbox) -> None:
     the first token reach the service before or after the admission."""
     handoffs = HANDOFF_QUEUES["handoffs"]
     is_prompt = config.pd_role == EngineRank.ROLE_PROMPT
-    outbox.put(RankStatus(dp_rank=dp_rank, state="ready", detail="", pd_role=config.pd_role, max_top_logprobs=1024))
+    is_taking_images = is_prompt or os.environ.get(PD_IMAGES_ENV) == "1"
+    outbox.put(
+        RankStatus(
+            dp_rank=dp_rank,
+            state="ready",
+            detail="",
+            pd_role=config.pd_role,
+            max_top_logprobs=1024,
+            accepts_image_tokens=is_taking_images,
+        )
+    )
     if is_prompt:
         while True:
             command = inbox.get()
@@ -629,9 +662,11 @@ def stand_in(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 @pytest.fixture(params=["logprobs_first", "admitted_first"])
 def stand_in_pd(request, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """A started P/D DeepInferBackend over stand-in prompt and completion ranks, in either order of arrival."""
+    """A started P/D DeepInferBackend over stand-in prompt and completion ranks, in either order of arrival; the
+    completion rank's engine does not take image token ids."""
     monkeypatch.setenv(ADDED_DIR_ENV, str(tmp_path))
     monkeypatch.setenv(ORDER_ENV, request.param)
+    monkeypatch.delenv(PD_IMAGES_ENV, raising=False)
     backend = start_backend(monkeypatch, stand_in_pd_rank, is_pd=True)
     yield backend
     for process in backend._list_processes:
@@ -748,9 +783,29 @@ def test_images_reach_the_engine_in_prompt_order_with_deepseek_s_token_counts(st
     check_images_reach_the_engine(stand_in, tmp_path)
 
 
+@pytest.fixture
+def stand_in_pd_images(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """A started P/D DeepInferBackend whose completion rank reports that its engine takes image token ids."""
+    monkeypatch.setenv(ADDED_DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(ORDER_ENV, "logprobs_first")
+    monkeypatch.setenv(PD_IMAGES_ENV, "1")
+    backend = start_backend(monkeypatch, stand_in_pd_rank, is_pd=True)
+    yield backend
+    for process in backend._list_processes:
+        process.kill()
+
+
+def test_pd_serves_images_when_the_completion_engine_takes_them(stand_in_pd_images: DeepInferBackend, tmp_path: Path) -> None:
+    """Under P/D, with every completion rank taking image token ids, images reach the prompt rank as outside P/D
+    (cand3b, 2P+6D: PDF 2.12 31/31)."""
+    assert stand_in_pd_images.serves_images()
+    check_images_reach_the_engine(stand_in_pd_images, tmp_path)
+
+
 def test_pd_refuses_images_before_any_fetch(stand_in_pd: DeepInferBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Under P/D a completion engine drops a prompt with image token ids and its rank fails (8xB300, 2 December
-    2026): the service refuses pictures with a 400, as DeepSeek's code refuses what its engine cannot serve."""
+    """Under P/D with a completion engine that does not take image token ids (before DeepInfer 59c22ea), the engine
+    drops a handed-off vision prompt and its rank fails (8xB300 3P+5D, 2 December 2026): the service refuses pictures
+    with a 400, as DeepSeek's code refuses what its engine cannot serve."""
     from deepinfer_server import service as service_module
 
     def resolve_nothing(*args, **map_kwargs):

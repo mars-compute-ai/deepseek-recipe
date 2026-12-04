@@ -186,6 +186,8 @@ class DeepInferBackend(InferenceBackend):
         self._is_serving_sampling_adjustments: bool | None = None
         self._vocab_size: int | None = None
         self._is_pd = is_pd
+        # under P/D: whether every completion rank reported so far takes image token ids; None before the first
+        self._is_completion_taking_images: bool | None = None
         # the prompt instance's ranks under P/D, equal to the completion instance's unless set
         self._prompt_dp_size = prompt_dp_size or config.dp_size
         self._warmup = warmup
@@ -293,14 +295,16 @@ class DeepInferBackend(InferenceBackend):
         return f"deepinfer ep{size}dp{size}"
 
     def serves_images(self) -> bool:
-        """Whether the launch enabled images, outside P/D: their bytes and sizes then go to the vision encoder.
+        """Whether the launch enabled images: their bytes and sizes then go to the prompt ranks' vision encoder.
 
-        Never under P/D: a completion engine rebuilds a handed-off request from its prompt token ids, drops one
-        whose image token ids lie past the vocabulary (only a prompt engine allows them), and its rank fails and
-        stalls its EP group (8xB300 3P+5D, 2 December 2026). The image warm-up, which would do the same at start,
-        is skipped there too.
+        Under P/D, also every completion rank's engine must have reported that it takes image token ids. A completion
+        engine rebuilds a handed-off request from its prompt token ids, and one without that support dropped a vision
+        prompt and failed its rank, stalling its EP group (8xB300 3P+5D, 2 December 2026; fixed in DeepInfer 59c22ea).
+        Until the ranks report, P/D serves no images; requests get 503 then anyway.
         """
-        return self._is_serving_images and not self._is_pd
+        if not self._is_serving_images:
+            return False
+        return not self._is_pd or self._is_completion_taking_images is True
 
     def serves_logprobs(self) -> bool:
         """Whether every rank's sampler returns the top_logprobs the protocols accept, up to TOP_LOGPROBS_MAX.
@@ -816,6 +820,10 @@ class DeepInferBackend(InferenceBackend):
                     self._set_ready_ranks.add((message.pd_role, message.dp_rank))
                     if self._min_top_logprobs is None or message.max_top_logprobs < self._min_top_logprobs:
                         self._min_top_logprobs = message.max_top_logprobs
+                    if message.pd_role == EngineRank.ROLE_COMPLETION:
+                        self._is_completion_taking_images = (
+                            self._is_completion_taking_images is not False and message.accepts_image_tokens
+                        )
                 else:
                     self._fail_in_flight(f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}")
                 if len(self._set_ready_ranks) == self._num_ranks:

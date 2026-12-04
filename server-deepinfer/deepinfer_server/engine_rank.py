@@ -166,6 +166,8 @@ class RankStatus:
         detail: the traceback of a failure
         pd_role: the rank's instance: off, prompt or completion
         max_top_logprobs: the most top_logprobs the rank's sampler returns (DEEPINFER_MAX_TOP_LOGPROBS)
+        accepts_image_tokens: whether the rank's engine takes a prompt's image token ids, which lie past the text
+            vocabulary; a completion engine needs it to take a handed-off vision prompt
     """
 
     dp_rank: int
@@ -173,6 +175,7 @@ class RankStatus:
     detail: str
     pd_role: str = "off"
     max_top_logprobs: int = 0
+    accepts_image_tokens: bool = False
 
 
 class EngineRank:
@@ -296,6 +299,7 @@ class EngineRank:
                 detail="",
                 pd_role=role,
                 max_top_logprobs=envs.DEEPINFER_MAX_TOP_LOGPROBS,
+                accepts_image_tokens=bool(getattr(engine, "accepts_image_tokens", False)),
             )
         )
         is_prompt = role == self.ROLE_PROMPT
@@ -378,6 +382,9 @@ class EngineRank:
                     list_events.append(self._end_event(request_id, self.FINISH_ENGINE_ABORTED, detail))
             list_engine_aborted.clear()
             if is_completion:
+                # a handoff the engine rejects (an older engine raised instead, failing this rank) ends alone
+                for rejected in engine.take_rejected() if hasattr(engine, "take_rejected") else []:
+                    list_events.append(self._end_event(rejected.request_id, self.FINISH_ADD_REFUSED, rejected.detail))
                 for admitted in engine.take_admitted():
                     set_live.add(admitted.request_id)
                     list_events.extend(
@@ -424,11 +431,8 @@ class EngineRank:
         a text request gets empty lists, as every request on an engine with a multimodal processor does.
 
         Raises:
-            ValueError: the request carries images and the engine has no multimodal processor, or hands
-                requests off to a completion engine, which drops a prompt with image token ids and fails
+            ValueError: the request carries images and the engine has no multimodal processor
         """
-        if command.list_image_bytes and command.decode_rank is not None:
-            raise ValueError("images are not served under P/D: the completion engine drops image token ids")
         if not has_multimodal:
             if command.list_image_bytes:
                 raise ValueError("this rank's engine has no multimodal processor")

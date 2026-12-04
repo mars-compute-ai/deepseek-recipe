@@ -385,7 +385,7 @@ def test_backend_capabilities() -> None:
     assert mock_backend().serves_logprobs() is False
     serving = DeepInferBackend(config, eos_token_id=1, list_thinking_end_ids=[2], is_serving_images=True)
     assert serving.serves_images() is True, "--serve-images sends images to the prompt ranks"
-    # under P/D a completion engine drops a handed-off prompt with image token ids and its rank fails
+    # under P/D, not until every completion rank reports that its engine takes image token ids
     serving_pd = DeepInferBackend(config, eos_token_id=1, list_thinking_end_ids=[2], is_serving_images=True, is_pd=True)
     assert serving_pd.serves_images() is False
 
