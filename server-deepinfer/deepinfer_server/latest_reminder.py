@@ -120,10 +120,23 @@ class LatestReminders:
             return None
         for index, message in enumerate(list_messages):
             if isinstance(message, dict) and message.get("role") == self.ROLE:
-                content = message.get("content")
+                if "content" not in message:
+                    return self._missing_content(index, body)
+                content = message["content"]
                 if not isinstance(content, str):
                     return self._type_error(index, content, body)
         return None
+
+    def _missing_content(self, index: int, body: bytes) -> ReminderError:
+        """The 422 of a Messages reminder without content: serde's missing field, at the end of the message."""
+        message = f"{self.BODY_ERROR_PREFIX}messages[{index}]: missing field `content`"
+        try:
+            locator = BodyLocator(body)
+            _, end = locator.span(["messages", index])
+            line, column = locator.line_column(end)
+        except (ValueError, IndexError):
+            return ReminderError(message, is_body_error=True)
+        return ReminderError(f"{message} at line {line} column {column}", is_body_error=True)
 
     def _placement_message(self, index: int) -> str:
         if self._is_anthropic:
@@ -172,7 +185,7 @@ class LatestReminders:
         for message in map_body.get("messages") or []:
             if isinstance(message, dict) and message.get("role") == cls.ROLE:
                 marker = f"{prefix}{len(map_contents)}"
-                map_contents[marker] = message["content"]
+                map_contents[marker] = message.get("content")
                 message["role"] = "user"
                 message["content"] = marker
         return map_contents

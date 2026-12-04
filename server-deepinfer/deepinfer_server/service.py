@@ -749,7 +749,8 @@ class Service:
             return error
         reminder_position = self._error_position(reminder_error.message)
         position = self._error_position(str(error))
-        if position is not None and position < reminder_position:
+        if reminder_position is None or (position is not None and position < reminder_position):
+            # an error without a place (a body read two ways) cannot be ordered: the recipe's stands
             return error
         return ServiceError(reminder_error.message, self.STATUS_UNPROCESSABLE, "invalid_request_error", code="invalid_request_error")
 

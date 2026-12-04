@@ -254,3 +254,30 @@ def test_a_typed_responses_item_of_an_unknown_role_is_dropped(backend) -> None:
         assert response.status_code == 200, response.text
         list_token_ids.append(backend.list_requests[-1].list_token_ids)
     assert list_token_ids[0] == list_token_ids[1] == list_token_ids[2]
+
+
+def test_a_messages_reminder_without_content_is_a_422(backend) -> None:
+    """serde's missing field at the end of the message, rather than a 500 (f6a73b47's review of 78cdd15, B1)."""
+    body = (
+        b'{"model": "' + MODEL.encode() + b'", "max_tokens": 8, "messages": [{"role": "latest_reminder"}, '
+        b'{"role": "user", "content": "hi"}]}'
+    )
+    response = make_client(backend).post(MAP_PATHS["messages"], content=body, headers={"content-type": "application/json"})
+    assert response.status_code == 422, response.text
+    column = body.index(b'"latest_reminder"}') + len(b'"latest_reminder"}')
+    assert error_of(response)["message"] == (
+        f"Failed to deserialize the JSON body into the target type: messages[0]: missing field `content` at line 1 column {column}"
+    )
+
+
+@pytest.mark.parametrize("order", ["before", "after"])
+def test_a_reminder_error_without_a_place_beside_another_body_error_is_no_500(backend, order: str) -> None:
+    """A duplicated `messages`, a non-text reminder and a bad temperature: a 4xx, not a 500 (B2)."""
+    messages = (
+        b'"messages": [], "messages": [{"role": "latest_reminder", "content": 5}, {"role": "user", "content": "hi"}]'
+    )
+    temperature = b'"temperature": "hot"'
+    fields = b", ".join([temperature, messages] if order == "before" else [messages, temperature])
+    body = b'{"model": "' + MODEL.encode() + b'", "max_tokens": 8, ' + fields + b"}"
+    response = make_client(backend).post(MAP_PATHS["messages"], content=body, headers={"content-type": "application/json"})
+    assert 400 <= response.status_code < 500, response.text
