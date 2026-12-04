@@ -12,7 +12,6 @@ from anyio import CancelScope
 from deepseek_recipe import CalcResizeError
 from deepseek_recipe import ChatCompletionRequest
 from deepseek_recipe import ChatCompletionResponse
-from deepseek_recipe import Conversation
 from deepseek_recipe import ConversionError
 from deepseek_recipe import ConversionOptions
 from deepseek_recipe import DeepseekV41Encoding
@@ -526,7 +525,6 @@ class Service:
         )
         options = converted.inference_options
         output_constraint = self._messages_output_constraint(protocol, map_body, model)
-        prompt_conversation = self._messages_prompt_conversation(converted.conversation, map_body, output_constraint)
         if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
             param = "logprobs" if options.top_logprobs is None else "top_logprobs"
             raise ServiceError(
@@ -535,10 +533,10 @@ class Service:
                 "invalid_request_error",
                 param=param,
             )
-        rendered = self._encoding.render_conversation(prompt_conversation)
+        rendered = self._encoding.render_conversation(converted.conversation)
         if rendered.image_sources and not self._backend.serves_images():
             raise ServiceError(self.IMAGES_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
-        list_token_ids = self._encoding.encode(prompt_conversation)
+        list_token_ids = self._encoding.encode(converted.conversation)
         list_images = []
         image_token_adjustment = 0
         if rendered.image_sources:
@@ -628,8 +626,7 @@ class Service:
           all three. A backend that applies them gets them (`_sampling_adjustments`); otherwise a non-empty
           `logit_bias` and a non-zero penalty are refused rather than ignored, as log probabilities are.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
-        - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it and
-          `_messages_prompt_conversation` renders it into the prompt, as Chat does.
+        - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` applies it.
         The body is parsed only when it names one of these fields, so most requests pay nothing.
         """
         if protocol.name == "chat_completions":
@@ -725,32 +722,6 @@ class Service:
         }
         # a refused schema raises the recipe's ConversionError, which the caller answers in Anthropic's envelope
         return ChatCompletionRequest(map_chat).convert(self._options).inference_options.output_constraint
-
-    @staticmethod
-    def _messages_prompt_conversation(
-        conversation: Conversation,
-        map_body: dict,
-        output_constraint: OutputConstraint | None,
-    ) -> Conversation:
-        """The conversation to render, with a Messages `output_config.format` schema in it as Chat puts its own.
-
-        A Chat `json_schema` response format is both decoded under and rendered into the first system message, so
-        the model reads the schema it must follow and the schema's tokens count as input. The recipe's Messages
-        conversion leaves `output_config.format` out of the conversation, so without this the schema was only a
-        decoding constraint: the same request read 32 input tokens on Messages and 166 on Chat (r4.2 acceptance).
-        The schema is rendered as the client sent it, as Chat renders `json_schema.schema` before normalization.
-        """
-        if output_constraint is None:
-            return conversation
-        schema = map_body["output_config"]["format"].get("schema")
-        return Conversation(
-            conversation.messages,
-            thinking_mode=conversation.thinking_mode,
-            tools=conversation.tools,
-            tool_choice=conversation.tool_choice,
-            reasoning_effort=conversation.reasoning_effort,
-            response_schema=schema,
-        )
 
     @staticmethod
     def _push(processor: StreamProcessor, chunk: InferenceChunk, is_stream: bool) -> list:
