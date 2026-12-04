@@ -1,6 +1,7 @@
 """Answers that must match DeepSeek's own API field by field (the 12-04 vendor comparison of 1b02675b)."""
 
 import json
+import time
 import pytest
 from deepseek_recipe import InferenceChunk
 from deepseek_recipe import InferenceFinishReason
@@ -164,6 +165,29 @@ def test_the_auto_at_fault_is_found_beside_another_auto(backend) -> None:
                             f"`disabled` at line 1 column {column}")
 
 
+def test_a_large_body_is_located_in_linear_time(backend) -> None:
+    """A 1.2 MB Chat body with one bad field is answered with its 422 in well under a second of locating, not the
+    quadratic tens of seconds a per-string position would cost."""
+    list_messages = [{"role": "user", "content": f"message {index}"} for index in range(40000)]
+    map_body = {"model": MODEL, "messages": list_messages, "thinking": {"type": "zzz"}}
+    body = json.dumps(map_body).encode()
+    assert len(body) > 1_200_000
+    start = time.perf_counter()
+    found = BodyLocator(body).find("zzz")
+    assert time.perf_counter() - start < 2.0
+    assert [(item.path, item.column) for item in found] == [("thinking.type", body.index(b'"zzz"') + len(b'"zzz"'))]
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 422, response.text
+
+
+def test_too_many_candidates_keep_the_400(backend) -> None:
+    """Past 8 occurrences of the unknown value, none is re-parsed and the recipe's 400 stands."""
+    list_messages = [{"role": "user", "content": "auto"} for _ in range(9)]
+    map_body = {"model": MODEL, "messages": list_messages, "thinking": {"type": "auto"}}
+    response = post_raw(backend, "chat_completions", json.dumps(map_body).encode())
+    assert response.status_code == 400, response.text
+
+
 def test_the_position_is_that_of_the_body_sent(backend) -> None:
     """A Chat body with a developer message is rewritten for the recipe, but the 422 counts in the client's bytes."""
     body = (b'{"model": "' + MODEL.encode() + b'", "messages": [{"role":"developer","content":"x"},'
@@ -180,8 +204,9 @@ def test_the_position_is_that_of_the_body_sent(backend) -> None:
         b'{"model":"m","messages":[],"thinking":{"type":"auto"},"x":' + b"[" * 100000 + b"]" * 100000 + b"}",
         b'{"model":"m","messages":[],"thinking":{"type":"auto"},"x":"\xff"}',
         b'{"model":"m","messages":[{"role":"developer","content":"x"}],"x":' + b"[" * 100000 + b"]" * 100000 + b"}",
+        b'{"model":"m","messages":[{"role":"developer","content":"\\ud800"},{"role":"user","content":"hi"}]}',
     ],
-    ids=["deep_nesting", "invalid_utf8", "developer_deep_nesting"],
+    ids=["deep_nesting", "invalid_utf8", "developer_deep_nesting", "developer_lone_surrogate"],
 )
 def test_a_body_the_locator_cannot_read_keeps_a_4xx(backend, body: bytes) -> None:
     response = post_raw(backend, "chat_completions", body)
@@ -196,6 +221,18 @@ def test_chat_developer_message_after_user_turns(backend) -> None:
     response = make_client(backend).post(MAP_PATHS["chat_completions"],
                                          json={"model": MODEL, "max_tokens": 16, "messages": list_messages})
     assert response.status_code == 200, response.text
+
+
+def test_chat_system_and_developer_messages_are_two_system_messages(backend) -> None:
+    list_token_ids = []
+    for role in ["system", "developer"]:
+        list_messages = [{"role": "system", "content": "You are terse."}, {"role": role, "content": "Answer in French."},
+                         {"role": "user", "content": "Hi"}]
+        response = make_client(backend).post(MAP_PATHS["chat_completions"],
+                                             json={"model": MODEL, "max_tokens": 16, "messages": list_messages})
+        assert response.status_code == 200, response.text
+        list_token_ids.append(backend.list_requests[-1].list_token_ids)
+    assert list_token_ids[0] == list_token_ids[1]
 
 
 def test_chat_developer_message_is_a_system_message(backend) -> None:

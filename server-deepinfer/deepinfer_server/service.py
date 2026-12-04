@@ -280,6 +280,7 @@ class Service:
     # the recipe's rejection of a body that is JSON but does not fit the request type
     RE_UNKNOWN_VARIANT = re.compile(r"^invalid request body: (unknown variant `(.*?)`, expected .*)$", re.DOTALL)
     LOCATE_SENTINEL = "deepinfer-locate"
+    MAX_LOCATE_CANDIDATES = 8
     BODY_DATA_ERROR_PREFIX = "Failed to deserialize the JSON body into the target type: "
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
@@ -656,7 +657,8 @@ class Service:
             if isinstance(message, dict) and message.get("role") == "developer":
                 message["role"] = "system"
                 is_changed = True
-        return json.dumps(map_body, ensure_ascii=False).encode() if is_changed else body
+        # ASCII escapes keep a lone surrogate escaped, for the recipe to refuse as it would the original body
+        return json.dumps(map_body).encode() if is_changed else body
 
     def _recipe_body(self, protocol: Protocol, body: bytes) -> bytes:
         """The body as the recipe reads it: on Chat, with developer messages made system messages."""
@@ -671,6 +673,11 @@ class Service:
         body. When it occurs more than once (`tool_choice` "auto" beside `thinking.type` "auto"), the occurrence at
         fault is the one that, replaced by another unknown value, draws the same error naming that value. When no
         single occurrence is found, or the error is of another kind, the request keeps the recipe's 400.
+
+        This holds for every unknown variant the recipe reports, not only `thinking.type`: serde does the same for any
+        field. The path is that of the JSON value, which matches serde_path_to_error for a plain field such as
+        `thinking.type`; inside an internally tagged enum (a content part's or `tool_choice`'s `type`) no vendor sample
+        has confirmed it yet.
         """
         match = self.RE_UNKNOWN_VARIANT.match(message)
         found = None if match is None else self._value_at_fault(protocol, message, match.group(2), body)
@@ -690,6 +697,9 @@ class Service:
         list_found = locator.find(value)
         if len(list_found) <= 1:
             return list_found[0] if list_found else None
+        if len(list_found) > self.MAX_LOCATE_CANDIDATES:
+            # one parse per candidate, on a request already refused: past the cap the recipe's 400 stands
+            return None
         # the occurrence at fault is the one that, made another unknown value, is refused with the same message
         expected = message.replace(f"unknown variant `{value}`", f"unknown variant `{self.LOCATE_SENTINEL}`", 1)
         list_at_fault = []
