@@ -51,6 +51,8 @@ class AddCommand:
         list_image_bytes: the encoded images the prompt's image placeholders refer to, in order
         list_image_sizes: (width, height) of each image as encoded, which sets its image tokens
         is_logprobs: whether the rank reports each token's log probability and top alternatives
+        list_state_boundaries: prompt positions where a later prompt is expected to diverge (the start of the last
+            user message), where the prefix cache saves an SWA state so the text before hits on its own
     """
 
     request_id: str
@@ -62,6 +64,7 @@ class AddCommand:
     list_image_bytes: tuple[bytes, ...] = ()
     list_image_sizes: tuple[tuple[int, int], ...] = ()
     is_logprobs: bool = False
+    list_state_boundaries: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -341,6 +344,9 @@ class EngineRank:
                         map_extra["prefix_cache"] = False
                     if not command.use_decode_writeback:
                         map_extra["decode_writeback"] = False
+                    if command.list_state_boundaries:
+                        # an engine without state boundaries ignores the key
+                        map_extra["state_boundaries"] = list(command.list_state_boundaries)
                     try:
                         seq = engine.add_request(
                             user_id="0",

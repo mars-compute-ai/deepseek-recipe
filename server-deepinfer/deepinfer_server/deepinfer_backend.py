@@ -447,6 +447,7 @@ class DeepInferBackend(InferenceBackend):
                     list_image_bytes=tuple(image.data for image in request.list_images),
                     list_image_sizes=tuple((image.width, image.height) for image in request.list_images),
                     is_logprobs=is_logprobs,
+                    list_state_boundaries=tuple(request.list_state_boundaries),
                 )
             )
             event = await next_event()

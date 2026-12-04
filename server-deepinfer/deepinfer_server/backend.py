@@ -33,6 +33,8 @@ class GenerationRequest:
             ignores it
         tool_call_grammar: the EBNF the answer after the thinking block must follow when thinking mode forces a tool
             call (`forced_tools`); it takes the place of any other constraint
+        list_state_boundaries: prompt positions where a later prompt is expected to diverge: the start of the last user
+            message of a long prompt, where the prefix cache saves a state so that the context before it hits on its own
     """
 
     request_id: str
@@ -47,6 +49,7 @@ class GenerationRequest:
     output_constraint: OutputConstraint | None = None
     sampling_adjustments: dict | None = None
     tool_call_grammar: str | None = None
+    list_state_boundaries: tuple[int, ...] = ()
 
     def resolve_output_constraint(self) -> OutputConstraint | None:
         """The constraint the backend decodes under: the conversion's, else the one the service adds."""

@@ -664,8 +664,53 @@ class Service:
                 output_constraint=output_constraint,
                 sampling_adjustments=self._sampling_adjustments(protocol, map_body),
                 tool_call_grammar=tool_call_grammar,
+                list_state_boundaries=() if list_images else self._state_boundaries(prompt_conversation, list_token_ids),
             ),
         )
+
+    # the shortest prompt worth a state boundary: the engine wants 4 blocks of 128 before it and a tail past the 128
+    # tokens whose states the end of the prefill saves anyway
+    STATE_BOUNDARY_MIN_TOKENS = 4 * 128 + 256
+
+    def _state_boundaries(self, conversation: Conversation, list_token_ids: list[int]) -> tuple[int, ...]:
+        """Where the last user message starts in the prompt, for a long prompt: the point a client's next request with
+        the same context and another question diverges, where the prefix cache saves a state (DeepInfer's
+        state_boundaries). It is the common prefix of the prompt and the prompt rendered without that message and what
+        follows it, so the template's own tail does not count. A prompt with images has none: the engine expands
+        their placeholders, which moves every position after them."""
+        if len(list_token_ids) < self.STATE_BOUNDARY_MIN_TOKENS:
+            return ()
+        index_last_user = next(
+            (index for index in range(len(conversation.messages) - 1, -1, -1) if conversation.messages[index].role == "user"),
+            None,
+        )
+        if not index_last_user:
+            return ()
+        map_format = {}
+        if conversation.response_schema is not None:
+            map_format["response_schema"] = conversation.response_schema
+        elif conversation.response_regex is not None:
+            map_format["response_regex"] = conversation.response_regex
+        elif conversation.response_format == "json_object":
+            map_format["response_format"] = "json_object"
+        prefix = Conversation(
+            list(conversation.messages[:index_last_user]),
+            thinking_mode=conversation.thinking_mode,
+            tools=conversation.tools,
+            tool_choice=conversation.tool_choice,
+            reasoning_effort=conversation.reasoning_effort,
+            **map_format,
+        )
+        try:
+            list_prefix_ids = self._encoding.encode(prefix)
+        except (ValueError, RuntimeError):
+            return ()
+        boundary = 0
+        for token_id, prefix_id in zip(list_token_ids, list_prefix_ids):
+            if token_id != prefix_id:
+                break
+            boundary += 1
+        return (boundary,) if 0 < boundary < len(list_token_ids) else ()
 
     async def _protocol_body(self, prepared: PreparedRequest) -> AsyncIterator[str]:
         """Turn the backend's chunks into the protocol's SSE frames or JSON body."""
