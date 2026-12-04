@@ -2,6 +2,7 @@
 
 import json
 import time
+import types
 import pytest
 from deepseek_recipe import InferenceChunk
 from deepseek_recipe import InferenceFinishReason
@@ -9,6 +10,8 @@ from deepseek_recipe import PromptUsage
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import MockBackend
 from deepinfer_server.body_location import BodyLocator
+from deepinfer_server.deepinfer_backend import DeepInferBackend
+from deepinfer_server.forced_tools import ForcedToolChoice
 from test_guards import MAP_PATHS
 from test_guards import MODEL
 from test_guards import TOKENIZER
@@ -17,6 +20,11 @@ from test_guards import make_client
 THINKING = "We need answer only number. 17*23 = 391. Need final only."
 ANSWER = "391"
 QUESTION = "How many positive divisors does 3600 have? Give the number."
+DSML = "｜DSML｜"
+TOOL_CALL_BLOCK = (
+    f'\n\n<{DSML} calls>\n<{DSML} invoke name="get_time">\n'
+    f'<{DSML} parameter name="city" string="true">Paris</{DSML} parameter>\n</{DSML} invoke>\n</{DSML} calls>'
+)
 
 
 class ThinkingBackend(MockBackend):
@@ -33,7 +41,8 @@ class ThinkingBackend(MockBackend):
             prompt_usage=PromptUsage(prompt_tokens=request.prompt_tokens, prompt_cache_hit_tokens=0),
             system_fingerprint=request.system_fingerprint,
         )
-        text = f"{self._thinking}</think>{ANSWER}" if request.starts_in_reasoning else ANSWER
+        answer = TOOL_CALL_BLOCK if request.tool_call_grammar is not None else ANSWER
+        text = f"{self._thinking}</think>{answer}" if request.starts_in_reasoning else answer
         for token_id in TOKENIZER.encode(text):
             yield InferenceChunk.tokens([token_id])
         yield InferenceChunk.finish(finish_reason=InferenceFinishReason.Stop)
@@ -258,3 +267,286 @@ def test_chat_developer_message_is_a_system_message(backend) -> None:
         assert response.status_code == 200, response.text
         list_token_ids.append(backend.list_requests[-1].list_token_ids)
     assert list_token_ids[0] == list_token_ids[1]
+
+
+def function_tool(name: str) -> dict:
+    return {"type": "function", "name": name, "description": f"The {name} of a city.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
+
+
+CHAT_TOOLS = [{"type": "function", "function": {k: v for k, v in function_tool(name).items() if k != "type"}}
+              for name in ["get_weather", "get_time"]]
+RESPONSES_TOOLS = [function_tool(name) for name in ["get_weather", "get_time"]]
+MESSAGES_TOOLS = [{"name": tool["name"], "description": tool["description"], "input_schema": tool["parameters"]}
+                  for tool in RESPONSES_TOOLS]
+WEATHER = "What's the weather in Paris right now?"
+
+
+@pytest.mark.parametrize(
+    ("protocol", "map_body", "list_allowed"),
+    [
+        ("chat_completions", {"messages": [{"role": "user", "content": WEATHER}], "thinking": {"type": "enabled"},
+                              "tools": CHAT_TOOLS, "tool_choice": {"type": "function", "function": {"name": "get_time"}}},
+         ["get_time"]),
+        ("chat_completions", {"messages": [{"role": "user", "content": WEATHER}], "thinking": {"type": "enabled"},
+                              "tools": CHAT_TOOLS, "tool_choice": "required"}, ["get_weather", "get_time"]),
+        ("responses", {"input": WEATHER, "reasoning": {"effort": "high"}, "tools": RESPONSES_TOOLS,
+                       "tool_choice": {"type": "function", "name": "get_time"}}, ["get_time"]),
+        ("responses", {"input": WEATHER, "reasoning": {"effort": "high"}, "tools": RESPONSES_TOOLS,
+                       "tool_choice": "required"}, ["get_weather", "get_time"]),
+        ("messages", {"messages": [{"role": "user", "content": WEATHER}], "tools": MESSAGES_TOOLS,
+                      "tool_choice": {"type": "tool", "name": "get_time"}}, ["get_time"]),
+    ],
+    ids=["chat-named", "chat-required", "responses-named", "responses-required", "messages-named"],
+)
+def test_forced_tool_choice_in_thinking_mode_thinks_then_calls(backend, protocol, map_body, list_allowed) -> None:
+    """A named or required tool_choice in thinking mode is served (vendor cases 2.7-*-thinking): the prompt is the
+    auto prompt over the allowed tools, the model thinks, and after the thinking block a grammar admits only a tool
+    call to an allowed tool, which comes back as the protocol's tool call."""
+    response = make_client(backend).post(MAP_PATHS[protocol], json={"model": MODEL, "max_tokens": 4096, **map_body})
+    assert response.status_code == 200, response.text
+    request = backend.list_requests[-1]
+    assert request.starts_in_reasoning
+    grammar = request.tool_call_grammar
+    assert grammar.startswith(f'root ::= "\\n\\n<{DSML} calls>\\n" invokes')
+    for name in ["get_weather", "get_time"]:
+        assert (f'invoke name=\\"{name}\\"' in grammar) == (name in list_allowed)
+    # the prompt is the thinking-mode auto prompt over the allowed tools, as the vendor's prompt token counts show
+    map_auto = dict(map_body, tool_choice={"type": "auto"} if protocol == "messages" else "auto")
+    if list_allowed == ["get_time"]:
+        map_auto["tools"] = [tool for tool in map_body["tools"] if "get_time" in json.dumps(tool)]
+    reference = make_client(backend).post(MAP_PATHS[protocol], json={"model": MODEL, "max_tokens": 4096, **map_auto})
+    assert reference.status_code == 200, reference.text
+    assert request.list_token_ids == backend.list_requests[-1].list_token_ids
+    assert backend.list_requests[-1].tool_call_grammar is None
+    body = response.json()
+    if protocol == "chat_completions":
+        choice = body["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["reasoning_content"] == THINKING
+        assert [call["function"]["name"] for call in choice["message"]["tool_calls"]] == ["get_time"]
+        assert json.loads(choice["message"]["tool_calls"][0]["function"]["arguments"]) == {"city": "Paris"}
+    elif protocol == "responses":
+        assert [item["type"] for item in body["output"]] == ["reasoning", "function_call"]
+        assert body["output"][1]["name"] == "get_time"
+    else:
+        assert [block["type"] for block in body["content"]] == ["thinking", "tool_use"]
+        assert body["stop_reason"] == "tool_use"
+        assert body["content"][1]["input"] == {"city": "Paris"}
+        assert body["usage"]["output_tokens_details"] == {"thinking_tokens": 18}
+
+
+def test_vendor_prompt_tokens_of_forced_tool_choice(backend) -> None:
+    """The vendor's prompt token counts for the 2.7 Chat cases: 299 for get_time named, 348 for required."""
+    tools = [{"type": "function", "function": {"name": name, "description": description, "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+        for name, description in [("get_weather", "Get the current weather for a city."),
+                                  ("get_time", "Get the current local time in a city.")]]
+    for tool_choice, prompt_tokens in [({"type": "function", "function": {"name": "get_time"}}, 299), ("required", 348)]:
+        body = {"model": MODEL, "max_tokens": 4096, "stream": False, "thinking": {"type": "enabled"}, "tools": tools,
+                "messages": [{"role": "user", "content": WEATHER}], "tool_choice": tool_choice}
+        response = make_client(backend).post(MAP_PATHS["chat_completions"], json=body)
+        assert response.status_code == 200, response.text
+        assert response.json()["usage"]["prompt_tokens"] == prompt_tokens
+
+
+def test_messages_any_stays_the_recipes_auto(backend) -> None:
+    """The recipe reads Messages `any` as auto in every mode and refuses nothing, so no call is forced."""
+    body = {"model": MODEL, "max_tokens": 64, "messages": [{"role": "user", "content": WEATHER}],
+            "tools": MESSAGES_TOOLS, "tool_choice": {"type": "any"}}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    assert backend.list_requests[-1].tool_call_grammar is None
+
+
+def test_responses_required_with_another_kind_of_tool_keeps_the_refusal(backend) -> None:
+    """Responses `required` with a tool a forced call could not name: the recipe's 400 stands."""
+    tools = [*RESPONSES_TOOLS, {"type": "web_search"}]
+    body = {"model": MODEL, "max_output_tokens": 64, "input": WEATHER, "reasoning": {"effort": "high"},
+            "tools": tools, "tool_choice": "required"}
+    response = make_client(backend).post(MAP_PATHS["responses"], json=body)
+    assert response.status_code == 400
+    assert not backend.list_requests
+
+
+def test_forced_tool_grammar_reaches_deepinfer_sampling(backend) -> None:
+    """The DeepInfer backend decodes under the tool-call grammar (ebnf) once the thinking block ends."""
+    body = {"model": MODEL, "max_tokens": 4096, "messages": [{"role": "user", "content": WEATHER}],
+            "thinking": {"type": "enabled"}, "tools": CHAT_TOOLS, "tool_choice": "required"}
+    assert make_client(backend).post(MAP_PATHS["chat_completions"], json=body).status_code == 200
+    request = backend.list_requests[-1]
+    stand_in = types.SimpleNamespace(**{name: getattr(DeepInferBackend, name) for name in
+                                        ("TEMPERATURE_DEFAULT", "TOP_P_DEFAULT", "MAP_SCHEMA_TYPES", "SCHEMA_ANY_JSON")},
+                                     _list_thinking_end_ids=[2])
+    map_sampling = DeepInferBackend._sampling_arguments(stand_in, request)
+    assert map_sampling["so_args"] == {"schema_type": "ebnf", "schema": request.tool_call_grammar,
+                                       "trigger_token_ids": [2]}
+
+
+GRAMMAR_TOOLS = [
+    {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {
+        "city": {"type": "string"}, "n": {"type": "integer"}, "opts": {}, "flag": {"type": "boolean"}},
+        "required": ["city"]}}},
+    {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
+    {"type": "function", "function": {"name": "closed", "parameters": {
+        "type": "object", "properties": {}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "optional", "parameters": {
+        "type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "object"}}}}},
+    {"type": "function", "function": {"name": "undeclared", "parameters": {"type": "object", "required": ["q"]}}},
+]
+
+
+def parameter(name: str, is_string: bool, value: str) -> str:
+    return f'<{DSML} parameter name="{name}" string="{str(is_string).lower()}">{value}</{DSML} parameter>'
+
+
+def call_block(name: str, *list_parameters: str) -> str:
+    inner = "\n".join(list_parameters)
+    return f'\n\n<{DSML} calls>\n<{DSML} invoke name="{name}">\n{inner}\n</{DSML} invoke>\n</{DSML} calls>'
+
+
+@pytest.mark.parametrize(
+    ("text", "is_accepted"),
+    [
+        (call_block("get_time", parameter("city", True, "Paris")), True),
+        (call_block("get_time", parameter("city", True, "<b>Paris</b> <br/> a</")), True),
+        (call_block("get_time", parameter("city", True, "a<")), True),
+        (call_block("get_time", parameter("city", True, "x"), parameter("n", False, "-12"),
+                    parameter("opts", False, '{"a": [1, 2.5e-05, null]}'), parameter("flag", False, "true")), True),
+        (call_block("get_time", parameter("city", True, "x"), parameter("opts", True, "hello")), True),
+        (call_block("ping"), True),
+        (call_block("ping", parameter("q", True, "hi"), parameter("k", False, "[1]")), True),
+        (call_block("closed"), True),
+        (call_block("optional"), True),
+        (call_block("optional", parameter("b", False, '{"html": "<p>x</p> a</ b<</c"}')), True),
+        (call_block("optional", parameter("a", True, "x"), parameter("b", False, "{}")), True),
+        (call_block("get_time", parameter("city", True, "if a << b and c </ d or e <//f <")), True),
+        (call_block("undeclared", parameter("q", False, "[1]")), True),
+        (ANSWER, False),
+        (call_block("search", parameter("q", True, "x")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("n", False, "Paris")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("n", True, "3")), False),
+        (call_block("get_time", parameter("n", False, "3")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("city", True, "y")), False),
+        (call_block("get_time", parameter("n", False, "3"), parameter("city", True, "x")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("flag", False, "yes")), False),
+        (call_block("closed", parameter("q", True, "hi")), False),
+        (call_block("get_time", parameter("city", True, f"a</{DSML} parameter>b")), False),
+        (call_block("get_time", parameter("city", True, "x")).removesuffix(f"\n</{DSML} calls>"), False),
+        (call_block("optional").replace(f'">\n\n</{DSML} invoke>', f'">\n</{DSML} invoke>'), False),
+        (call_block("optional", parameter("b", False, f'{{"k": "a</{DSML} parameter>"}}')), False),
+        (call_block("optional", parameter("b", False, f'{{"k": "a<</{DSML}"}}')), False),
+        (call_block("get_time", parameter("city", True, f"a<</{DSML} parameter>b")), False),
+        (call_block("get_time", parameter("city", True, f"a</</{DSML} parameter>b")), False),
+        (call_block("undeclared"), False),
+    ],
+    ids=["call", "html_value", "value_ends_in_lt", "typed_values", "untyped_as_text", "no_parameters",
+         "any_parameters", "closed_schema_empty", "optional_none", "json_string_with_html", "optional_both", "text_with_lt_and_slashes",
+         "required_but_undeclared", "text", "tool_not_allowed", "integer_not_json", "integer_as_text",
+         "required_missing", "repeated", "out_of_schema_order", "boolean_not_json", "closed_schema_parameter",
+         "value_holds_the_closing_tag", "block_not_closed", "optional_empty_without_line",
+         "json_string_holds_the_closing_tag", "json_string_holds_lt_then_the_closing_tag",
+         "text_holds_lt_then_the_closing_tag", "text_holds_lt_slash_then_the_closing_tag", "required_undeclared_missing"],
+)
+def test_tool_grammar_admits_only_well_formed_calls(text: str, is_accepted: bool) -> None:
+    """Compiled by xgrammar over the model's vocabulary, as the engine compiles it, and fed the real token ids: the
+    encoding's own tool-call block with schema-typed values passes and may end; anything else does not."""
+    xgrammar = pytest.importorskip("xgrammar")
+    transformers = pytest.importorskip("transformers")
+    from test_guards import TOKENIZER_PATH  # noqa: PLC0415
+
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_file=str(TOKENIZER_PATH),
+                                                     eos_token="<｜end▁of▁sentence｜>")
+    compiler = xgrammar.GrammarCompiler(xgrammar.TokenizerInfo.from_huggingface(tokenizer, vocab_size=len(tokenizer)))
+    body = {"model": MODEL, "messages": [], "tools": GRAMMAR_TOOLS, "tool_choice": "required"}
+    grammar = compiler.compile_grammar(
+        ForcedToolChoice.from_body("chat_completions", json.dumps(body).encode()).grammar()
+    )
+    matcher = xgrammar.GrammarMatcher(grammar)
+    is_matched = all(matcher.accept_token(token_id) for token_id in TOKENIZER.encode(text))
+    assert (is_matched and matcher.accept_token(tokenizer.eos_token_id)) == is_accepted
+
+
+class BlockBackend(ThinkingBackend):
+    """The mock, answering with a short thinking block and then a given tool-call block, as a model off the grammar
+    could."""
+
+    def __init__(self, block: str) -> None:
+        super().__init__()
+        self._block = block
+
+    async def generate(self, request: GenerationRequest):
+        self.list_requests.append(request)
+        yield InferenceChunk.ready(
+            prompt_usage=PromptUsage(prompt_tokens=request.prompt_tokens, prompt_cache_hit_tokens=0),
+            system_fingerprint=request.system_fingerprint,
+        )
+        for token_id in TOKENIZER.encode(f"think</think>{self._block}"):
+            yield InferenceChunk.tokens([token_id])
+        yield InferenceChunk.finish(finish_reason=InferenceFinishReason.Stop)
+
+
+MAP_FORCED_BODIES = {
+    "chat_completions": {"messages": [{"role": "user", "content": WEATHER}], "thinking": {"type": "enabled"},
+                         "tools": CHAT_TOOLS, "tool_choice": "required"},
+    "responses": {"input": WEATHER, "reasoning": {"effort": "high"}, "tools": RESPONSES_TOOLS,
+                  "tool_choice": "required"},
+    "messages": {"messages": [{"role": "user", "content": WEATHER}], "tools": MESSAGES_TOOLS,
+                 "tool_choice": {"type": "tool", "name": "get_time"}},
+}
+
+
+@pytest.mark.parametrize("is_stream", [False, True], ids=["body", "stream"])
+@pytest.mark.parametrize("protocol", list(MAP_FORCED_BODIES))
+@pytest.mark.parametrize(
+    ("block", "arguments", "map_input"),
+    [
+        (call_block("get_time"), "{}", {}),
+        (call_block("get_time", parameter("city", True, "Paris"), parameter("city", True, "Rome")),
+         '{"city": "Paris", "city": "Rome"}', {"city": "Rome"}),
+        (call_block("get_time", parameter("city", False, "Paris")), '{"city": Paris}', {}),
+    ],
+    ids=["required_missing", "repeated", "string_false_not_json"],
+)
+def test_the_parser_on_a_call_the_grammar_refuses(protocol, is_stream, block, arguments, map_input) -> None:
+    """What the recipe's parser makes of a call the grammar no longer lets through, should one reach it: never an error
+    or a 500, always a tool call. A missing required parameter gives empty arguments. A repeated name gives Chat and
+    Responses `arguments` text with the key twice and Messages the last value. A string="false" value that is not
+    JSON gives Chat and Responses `arguments` that are not JSON and Messages no input."""
+    body = {"model": MODEL, "max_tokens": 4096, "stream": is_stream, **MAP_FORCED_BODIES[protocol]}
+    response = make_client(BlockBackend(block)).post(MAP_PATHS[protocol], json=body)
+    assert response.status_code == 200, response.text
+    if is_stream:
+        assert '"get_time"' in response.text
+        assert '"type":"error"' not in response.text
+        return
+    map_body = response.json()
+    if protocol == "chat_completions":
+        assert map_body["choices"][0]["finish_reason"] == "tool_calls"
+        assert map_body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == arguments
+    elif protocol == "responses":
+        assert next(item for item in map_body["output"] if item["type"] == "function_call")["arguments"] == arguments
+    else:
+        assert map_body["stop_reason"] == "tool_use"
+        assert next(item for item in map_body["content"] if item["type"] == "tool_use")["input"] == map_input
+
+
+def test_forced_rewrite_keeps_a_lone_surrogate_escaped() -> None:
+    """The rewritten body is ASCII-escaped, so a lone surrogate escape stays one instead of failing to encode."""
+    tools = [{"type": "function", "function": {"name": "get_time", "description": "\ud800"}}]
+    body = json.dumps({"model": MODEL, "messages": [], "tools": tools, "tool_choice": "required"}).encode()
+    forced = ForcedToolChoice.from_body("chat_completions", body)
+    assert b"\\ud800" in forced.body
+
+
+def test_a_forced_call_drops_the_messages_format(backend) -> None:
+    """A Messages named tool in thinking mode with output_config.format: the answer is the call, so the request
+    carries the grammar and no format constraint."""
+    body = {"model": MODEL, "max_tokens": 4096, "messages": [{"role": "user", "content": WEATHER}],
+            "tools": MESSAGES_TOOLS, "tool_choice": {"type": "tool", "name": "get_time"},
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    request = backend.list_requests[-1]
+    assert request.tool_call_grammar is not None
+    assert request.output_constraint is None

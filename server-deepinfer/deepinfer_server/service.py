@@ -40,6 +40,7 @@ from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import InferenceBackend
 from deepinfer_server.body_location import BodyLocator
 from deepinfer_server.body_location import StringValue
+from deepinfer_server.forced_tools import ForcedToolChoice
 from deepinfer_server.thinking_usage import ThinkingTokens
 
 
@@ -290,6 +291,7 @@ class Service:
     PENALTY_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which applies no repetition penalties."
     # the Anthropic Messages API takes temperature in [0, 1]; the recipe's shared check is the OpenAI range [0, 2]
     MESSAGES_TEMPERATURE_MESSAGE = "Invalid temperature value, the valid range of temperature is [0, 1]"
+    THINKING_TOOL_CHOICE_MESSAGE = "Thinking mode does not support this tool_choice"
     MESSAGES_FORMAT_TYPE_MESSAGE = "Invalid output_config.format type, the supported type is json_schema"
     MAP_REASONING_CONTENT_BEHAVIORS = {
         "fill_empty": ReasoningContentBehavior.FillEmpty,
@@ -534,11 +536,26 @@ class Service:
             raise self._body_error(protocol, str(error), body_sent) from error
         model = protocol_request.model
         map_body = self._fields_checked_here(protocol, body)
-        converted = protocol_request.convert(
-            self._options if protocol.name == "chat_completions" else self._options_filled
-        )
+        options_conversion = self._options if protocol.name == "chat_completions" else self._options_filled
+        tool_call_grammar = None
+        try:
+            converted = protocol_request.convert(options_conversion)
+        except ConversionError as error:
+            # thinking mode with a named or required tool_choice: think, then call, as DeepSeek's API does
+            forced = (
+                ForcedToolChoice.from_body(protocol.name, body)
+                if str(error) == self.THINKING_TOOL_CHOICE_MESSAGE
+                else None
+            )
+            if forced is None:
+                raise
+            converted = protocol.request_type(forced.body).convert(options_conversion)
+            tool_call_grammar = forced.grammar()
         options = converted.inference_options
         output_constraint = self._messages_output_constraint(protocol, map_body, model)
+        if tool_call_grammar is not None:
+            # a forced call's answer is the call: a Messages output_config.format has no text left to shape
+            output_constraint = None
         if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
             param = "logprobs" if options.top_logprobs is None else "top_logprobs"
             raise ServiceError(
@@ -589,6 +606,7 @@ class Service:
                 system_fingerprint=self._system_fingerprint,
                 output_constraint=output_constraint,
                 sampling_adjustments=self._sampling_adjustments(protocol, map_body),
+                tool_call_grammar=tool_call_grammar,
             ),
         )
 

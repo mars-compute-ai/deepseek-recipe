@@ -30,6 +30,8 @@ class GenerationRequest:
             (Messages `output_config.format`); `inference_options.output_constraint` otherwise
         sampling_adjustments: Chat's `logit_bias` ({token id: bias}), `presence_penalty` and `frequency_penalty`,
             only those set to something other than nothing or zero, and only for a backend that applies them
+        tool_call_grammar: the EBNF the answer after the thinking block must follow when thinking mode forces a tool
+            call (`forced_tools`); it takes the place of any other constraint
     """
 
     request_id: str
@@ -43,6 +45,7 @@ class GenerationRequest:
     system_fingerprint: str | None = None
     output_constraint: OutputConstraint | None = None
     sampling_adjustments: dict | None = None
+    tool_call_grammar: str | None = None
 
     def resolve_output_constraint(self) -> OutputConstraint | None:
         """The constraint the backend decodes under: the conversion's, else the one the service adds."""
