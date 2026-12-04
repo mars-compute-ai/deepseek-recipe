@@ -3,12 +3,14 @@
 import json
 import time
 import types
+from pathlib import Path
 import pytest
 from deepseek_recipe import InferenceChunk
 from deepseek_recipe import InferenceFinishReason
 from deepseek_recipe import PromptUsage
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import MockBackend
+from deepinfer_server.body_errors import BodyErrors
 from deepinfer_server.body_location import BodyLocator
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.forced_tools import ForcedToolChoice
@@ -192,7 +194,7 @@ def test_a_large_body_is_located_in_linear_time(backend) -> None:
 def test_a_body_full_of_matches_is_refused_in_linear_time(backend) -> None:
     """50 000 occurrences of the unknown value: the walk stops at 9, past the cap of 8, and the recipe's 400 stands
     at once instead of a position computed from the start for every match."""
-    map_body = {"model": MODEL, "messages": [{"role": "user", "content": ["auto"] * 50000}],
+    map_body = {"model": MODEL, "messages": [{"role": "user", "content": QUESTION}], "extra": ["auto"] * 50000,
                 "thinking": {"type": "auto"}}
     body = json.dumps(map_body).encode()
     start = time.perf_counter()
@@ -212,8 +214,8 @@ def test_too_many_candidates_keep_the_400(backend) -> None:
 
 def test_an_unknown_chat_role_lists_developer(backend) -> None:
     """An unknown Chat role is refused with DeepSeek's list of roles, which names `developer` after `system`; the
-    recipe's own list lacks it because the service reads developer before the recipe does. Messages roles are its
-    own and unchanged."""
+    recipe's own list lacks it because the service reads developer before the recipe does. Messages lists its own
+    roles, with `latest_reminder`, which the service carries through itself."""
     body = json.dumps({"model": MODEL, "messages": [{"role": "foo", "content": "x"}]}).encode()
     response = post_raw(backend, "chat_completions", body)
     assert response.status_code == 422, response.text
@@ -225,7 +227,7 @@ def test_an_unknown_chat_role_lists_developer(backend) -> None:
     body = json.dumps({"model": MODEL, "max_tokens": 8, "messages": [{"role": "foo", "content": "x"}]}).encode()
     response = post_raw(backend, "messages", body)
     assert response.status_code == 422, response.text
-    assert "expected one of `user`, `assistant`, `system` at" in response.json()["error"]["message"]
+    assert "expected one of `user`, `assistant`, `system`, `latest_reminder` at" in response.json()["error"]["message"]
 
 
 def test_the_position_is_that_of_the_body_sent(backend) -> None:
@@ -568,3 +570,70 @@ def test_a_forced_call_drops_the_messages_format(backend) -> None:
     request = backend.list_requests[-1]
     assert request.tool_call_grammar is not None
     assert request.output_constraint is None
+
+
+VENDOR_TYPE_ERRORS = json.loads((Path(__file__).parent / "data" / "vendor_type_errors.json").read_text())["cases"]
+MAP_VENDOR_PROTOCOLS = {"chat": "chat_completions", "messages": "messages", "responses": "responses"}
+
+
+@pytest.mark.parametrize("case", VENDOR_TYPE_ERRORS, ids=[case["case"] for case in VENDOR_TYPE_ERRORS])
+def test_a_body_the_request_type_cannot_read_gets_the_vendors_answer(backend, case: dict) -> None:
+    """Each of the vendor's answers to a body of the wrong shape, word for word, path and position included: 422
+    `Failed to deserialize the JSON body into the target type: <path>: <serde text> at line L column C`, or for a tag
+    given a number the vendor's 400 `Failed to parse the request body as JSON: <path>: expected value at …`. The
+    request is the vendor's, sent with the bytes it was sent with; it fails before the model name is read."""
+    request = dict(case["request"], model=MODEL) if case.get("served_model") else case.get("request")
+    body = case["body"].encode() if "body" in case else json.dumps(request, ensure_ascii=False).encode()
+    response = post_raw(backend, MAP_VENDOR_PROTOCOLS[case["protocol"]], body)
+    assert response.status_code == case["status"], response.text
+    map_error = response.json()["error"]
+    assert map_error["message"] == case["message"]
+    assert map_error["type"] == "invalid_request_error"
+    if case["protocol"] != "messages":
+        assert map_error["code"] == "invalid_request_error"
+    assert not backend.list_requests
+
+
+def test_the_error_search_is_bounded(backend) -> None:
+    """A body whose error cannot be placed within the parse budget keeps the recipe's 400, quickly."""
+    list_messages = [{"role": "user", "content": f"m{index}"} for index in range(5000)]
+    list_messages.append({"role": "user", "content": 123})
+    body = json.dumps({"model": MODEL, "messages": list_messages}).encode()
+    start = time.perf_counter()
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code in (400, 422)
+    assert time.perf_counter() - start < 10
+
+
+def test_a_logit_bias_array_is_ignored(backend) -> None:
+    """DeepSeek's API answers a Chat logit_bias given as an array with 200 and ignores it, so does this service."""
+    body = {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": QUESTION}], "logit_bias": [1]}
+    response = make_client(backend).post(MAP_PATHS["chat_completions"], json=body)
+    assert response.status_code == 200, response.text
+    assert backend.list_requests[-1].sampling_adjustments is None
+
+
+def test_a_body_past_the_search_size_keeps_the_400(backend) -> None:
+    """A body over 1 MiB is not searched for its fault: it keeps the recipe's 400 rather than spending seconds."""
+    list_messages = [{"role": "user", "content": "x" * 1000} for _ in range(1100)] + [{"role": "user", "content": 123}]
+    body = json.dumps({"model": MODEL, "messages": list_messages}).encode()
+    assert len(body) > BodyErrors.MAX_SEARCH_BYTES
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 400, response.text
+
+
+@pytest.mark.parametrize(
+    ("protocol", "index_repeat", "path"),
+    [("chat_completions", 3, "messages[0]"), ("messages", 4, "messages[0].content")],
+    ids=["chat", "messages"],
+)
+def test_the_first_of_two_identical_faults_is_named(backend, protocol: str, index_repeat: int, path: str) -> None:
+    """serde stops at the first fault in body order, so the vendor names the first of two identical ones."""
+    list_messages = [{"role": "user", "content": 5}]
+    list_messages += [{"role": "assistant" if index % 2 else "user", "content": "x"} for index in range(1, index_repeat)]
+    list_messages.append({"role": "user", "content": 5})
+    body = json.dumps({"model": MODEL, "max_tokens": 8, "messages": list_messages}).encode()
+    response = post_raw(backend, protocol, body)
+    assert response.status_code == 422, response.text
+    message = response.json()["error"]["message"]
+    assert message.startswith(f"Failed to deserialize the JSON body into the target type: {path}: ")

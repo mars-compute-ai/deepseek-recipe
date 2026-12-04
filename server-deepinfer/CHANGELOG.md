@@ -18,6 +18,16 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   comparison covers Chat, Messages and Responses (`reasoning.effort: "auto"` gets the same 422). When the
   value cannot be placed at a single path (more than 8 occurrences, or a body that is not UTF-8 or nests deeper than
   128 levels), the 400 stays. (#21)
+- **Any value the request type cannot read is a 422**, as on DeepSeek's API, not only an unknown enum value:
+  `Failed to deserialize the JSON body into the target type: <path>: <serde text> at line L column C`. This covers a
+  wrong JSON type, a number out of range and a missing field. The path stops where the vendor's serde reads a value
+  whole: a Chat message, a Messages message's content, Responses `input`, Chat `stop` and `tool_choice`, Messages
+  `system`. The position is where serde reports it. Type names follow the vendor's (`ThinkingOptions`,
+  `MessageParam`, …). A tag given a number (`thinking.type`, Messages `role`, `reasoning.effort`) gets the vendor's
+  400 `Failed to parse the request body as JSON: <path>: expected value at …`. Of the vendor's 76-request scan, 75
+  match; the one left is the `at '': ` before a schema error's reason. A body over 1 MiB is not searched for its
+  fault and keeps the 400. A duplicate field is still accepted, where the vendor answers 422. (#26)
+- **Chat `logit_bias` given an array is ignored**, as DeepSeek's API ignores it: 200, where it was a 400. (#26)
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the
   vendor's case, not 166). This reverts #19. (#21)
@@ -30,6 +40,21 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   instead of failing the rank. (#25)
 
 ### Added
+
+- **`latest_reminder` follows DeepSeek's rules.**
+  - Messages takes the role and renders it as Chat does. It was refused with a 422 unknown variant.
+  - Both protocols refuse a reminder that is not immediately followed by a user message, or whose content is not
+    `<date>,<weekday>,<location>,<platform>,<language>`. The checks are: at least 5 fields, a valid YYYY-MM-DD date,
+    platform `App` or `Web`, a supported language, and the date's weekday in that language. Each refusal is a 400
+    with the vendor's message and format description.
+  - A Messages reminder whose content is not text is a 422.
+  - The Messages role error lists `latest_reminder`.
+  - The supported languages are the nine DeepSeek's API knows, by these exact names: English, 中文, 日本語, 한국어,
+    Deutsch, العربية, हिन्दी, ไทย, Türkçe.
+  - The first message at fault is reported, a reminder's fields before its placement, and a tool call's pairing
+    before either.
+  - Responses takes no reminder, as the vendor's: an untyped item of an unknown role is a 422 at `input`, and a typed
+    `message` item of an unknown role is dropped. (#26)
 
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
   the model thinks, then must call an allowed tool, as on DeepSeek's API. It was refused with a 400 "Thinking mode does

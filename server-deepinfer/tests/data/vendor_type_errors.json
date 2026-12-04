@@ -1,0 +1,2295 @@
+{
+ "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines. EDGE- cases: 1b02675b's review of #26 (vendor_edge/), sent as Python's default json.dumps writes them (ASCII escapes). P3- cases: the third probe (12-04 ~03:20Z); a case with served_model is sent with the served model name, since it fails after the model is read.",
+ "cases": [
+  {
+   "case": "T-chat-assistant_tool_calls-dict",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "assistant",
+      "content": "x",
+      "tool_calls": {
+       "id": 1
+      }
+     },
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: invalid type: map, expected a sequence at line 1 column 105"
+  },
+  {
+   "case": "T-chat-frequency_penalty-list",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "frequency_penalty": [
+     0
+    ]
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: frequency_penalty: invalid type: sequence, expected f32 at line 1 column 154"
+  },
+  {
+   "case": "T-chat-logprobs-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "logprobs": "yes"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: logprobs: invalid type: string \"yes\", expected a boolean at line 1 column 150"
+  },
+  {
+   "case": "T-chat-max_tokens-float",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 1.5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: floating point `1.5`, expected u32 at line 1 column 99"
+  },
+  {
+   "case": "T-chat-max_tokens-neg",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": -1,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid value: integer `-1`, expected u32 at line 1 column 98"
+  },
+  {
+   "case": "T-chat-max_tokens-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": "5",
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"5\", expected u32 at line 1 column 99"
+  },
+  {
+   "case": "T-chat-messages-NoneType",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": null,
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages: invalid type: null, expected a sequence at line 1 column 44"
+  },
+  {
+   "case": "T-chat-messages-dict",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": {
+     "role": "user"
+    },
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages: invalid type: map, expected a sequence at line 1 column 40"
+  },
+  {
+   "case": "T-chat-messages-missing",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: missing field `messages` at line 1 column 78"
+  },
+  {
+   "case": "T-chat-messages-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": "hi",
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages: invalid type: string \"hi\", expected a sequence at line 1 column 44"
+  },
+  {
+   "case": "T-chat-messages_0-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     "hi"
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: invalid type: string \"hi\", expected internally tagged enum ChatCompletionRequestMessage at line 1 column 45"
+  },
+  {
+   "case": "T-chat-messages_0_content-int",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": 123
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 1 column 74"
+  },
+  {
+   "case": "T-chat-messages_0_content_text-list",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": 5
+       }
+      ]
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: invalid type: integer `5`, expected a string at line 1 column 100"
+  },
+  {
+   "case": "T-chat-messages_0_role-int",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": 1,
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].role: invalid type: integer `1`, expected variant identifier at line 1 column 51"
+  },
+  {
+   "case": "T-chat-model-int",
+   "protocol": "chat",
+   "request": {
+    "model": 123,
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: model: invalid type: integer `123`, expected a string at line 1 column 13"
+  },
+  {
+   "case": "T-chat-model-missing",
+   "protocol": "chat",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: missing field `model` at line 1 column 105"
+  },
+  {
+   "case": "T-chat-n-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "n": "1"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: n: invalid type: string \"1\", expected u8 at line 1 column 141"
+  },
+  {
+   "case": "T-chat-presence_penalty-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "presence_penalty": "0"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: presence_penalty: invalid type: string \"0\", expected f32 at line 1 column 156"
+  },
+  {
+   "case": "T-chat-response_format-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "response_format": "json"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: response_format: invalid type: string \"json\", expected internally tagged enum ResponseFormat at line 1 column 158"
+  },
+  {
+   "case": "T-chat-seed-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "seed": "1"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: seed: invalid type: string \"1\", expected u64 at line 1 column 144"
+  },
+  {
+   "case": "T-chat-stop-int",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "stop": 5
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stop: expected a string or a list at line 1 column 143"
+  },
+  {
+   "case": "T-chat-stream-int",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "stream": 1
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stream: invalid type: integer `1`, expected a boolean at line 1 column 144"
+  },
+  {
+   "case": "T-chat-stream-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "stream": "true"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stream: invalid type: string \"true\", expected a boolean at line 1 column 149"
+  },
+  {
+   "case": "T-chat-stream_options-bool",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "stream_options": true
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stream_options: invalid type: boolean `true`, expected struct StreamOptions at line 1 column 155"
+  },
+  {
+   "case": "T-chat-temperature-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "temperature": "0.5"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"0.5\", expected f32 at line 1 column 153"
+  },
+  {
+   "case": "T-chat-thinking-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": "enabled"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: thinking: invalid type: string \"enabled\", expected struct ThinkingOptions at line 1 column 120"
+  },
+  {
+   "case": "T-chat-thinking_type-int",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": 5
+    }
+   },
+   "status": 400,
+   "message": "Failed to parse the request body as JSON: thinking.type: expected value at line 1 column 121"
+  },
+  {
+   "case": "T-chat-tool_choice-int",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "tool_choice": 5
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tool_choice: expected one of `none`, `auto`, `required` or a tool at line 1 column 150"
+  },
+  {
+   "case": "T-chat-tools-dict",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "tools": {
+     "name": "f"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools: invalid type: map, expected a sequence at line 1 column 142"
+  },
+  {
+   "case": "T-chat-tools_0_function_name-int",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": 7,
+       "parameters": {
+        "type": "object",
+        "properties": {}
+       }
+      }
+     }
+    ]
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools[0].function.name: invalid type: integer `7`, expected a string at line 1 column 186"
+  },
+  {
+   "case": "T-chat-top_logprobs-str",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "top_logprobs": "3"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: top_logprobs: invalid type: string \"3\", expected u8 at line 1 column 152"
+  },
+  {
+   "case": "T-chat-top_p-bool",
+   "protocol": "chat",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "top_p": true
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: top_p: invalid type: boolean `true`, expected f32 at line 1 column 146"
+  },
+  {
+   "case": "T-messages-content_block_type-int",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": 5,
+        "text": "hi"
+       }
+      ]
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].content: invalid type: integer `5`, expected variant identifier at line 1 column 97"
+  },
+  {
+   "case": "T-messages-max_tokens-float",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 1.5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: floating point `1.5`, expected u32 at line 1 column 99"
+  },
+  {
+   "case": "T-messages-max_tokens-neg",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": -1,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid value: integer `-1`, expected u32 at line 1 column 98"
+  },
+  {
+   "case": "T-messages-max_tokens-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": "5",
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"5\", expected u32 at line 1 column 99"
+  },
+  {
+   "case": "T-messages-messages-NoneType",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": null,
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages: invalid type: null, expected a sequence at line 1 column 44"
+  },
+  {
+   "case": "T-messages-messages-dict",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": {
+     "role": "user"
+    },
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages: invalid type: map, expected a sequence at line 1 column 40"
+  },
+  {
+   "case": "T-messages-messages-missing",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: missing field `messages` at line 1 column 78"
+  },
+  {
+   "case": "T-messages-messages-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": "hi",
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages: invalid type: string \"hi\", expected a sequence at line 1 column 44"
+  },
+  {
+   "case": "T-messages-messages_0-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     "hi"
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: invalid type: string \"hi\", expected adjacently tagged enum MessageParam at line 1 column 45"
+  },
+  {
+   "case": "T-messages-messages_0_content-int",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": 123
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].content: expected a string or a list at line 1 column 73"
+  },
+  {
+   "case": "T-messages-messages_0_content_text-list",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "text",
+        "text": 5
+       }
+      ]
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].content: invalid type: integer `5`, expected a string at line 1 column 99"
+  },
+  {
+   "case": "T-messages-messages_0_role-int",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": 1,
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 400,
+   "message": "Failed to parse the request body as JSON: messages[0].role: expected value at line 1 column 51"
+  },
+  {
+   "case": "T-messages-metadata-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "metadata": "x"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: metadata: invalid type: string \"x\", expected struct Metadata at line 1 column 148"
+  },
+  {
+   "case": "T-messages-model-int",
+   "protocol": "messages",
+   "request": {
+    "model": 123,
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: model: invalid type: integer `123`, expected a string at line 1 column 13"
+  },
+  {
+   "case": "T-messages-model-missing",
+   "protocol": "messages",
+   "request": {
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: missing field `model` at line 1 column 105"
+  },
+  {
+   "case": "T-messages-stop_sequences-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "stop_sequences": "x"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stop_sequences: invalid type: string \"x\", expected a sequence at line 1 column 154"
+  },
+  {
+   "case": "T-messages-stream-int",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "stream": 1
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stream: invalid type: integer `1`, expected a boolean at line 1 column 144"
+  },
+  {
+   "case": "T-messages-stream-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "stream": "true"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stream: invalid type: string \"true\", expected a boolean at line 1 column 149"
+  },
+  {
+   "case": "T-messages-system-int",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "system": 5
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: system: expected a string or a list at line 1 column 145"
+  },
+  {
+   "case": "T-messages-temperature-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "temperature": "0.5"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"0.5\", expected f32 at line 1 column 153"
+  },
+  {
+   "case": "T-messages-thinking-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": "enabled"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: thinking: invalid type: string \"enabled\", expected struct ThinkingOptions at line 1 column 120"
+  },
+  {
+   "case": "T-messages-thinking_budget_tokens-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "enabled",
+     "budget_tokens": "x"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: thinking.budget_tokens: invalid type: string \"x\", expected u64 at line 1 column 151"
+  },
+  {
+   "case": "T-messages-thinking_type-int",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": 5
+    }
+   },
+   "status": 400,
+   "message": "Failed to parse the request body as JSON: thinking.type: expected value at line 1 column 121"
+  },
+  {
+   "case": "T-messages-tool_choice-str",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "tool_choice": "auto"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tool_choice: invalid type: string \"auto\", expected internally tagged enum AnthropicToolChoice at line 1 column 154"
+  },
+  {
+   "case": "T-messages-tools-dict",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "tools": {
+     "name": "f"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools: invalid type: map, expected a sequence at line 1 column 142"
+  },
+  {
+   "case": "T-messages-top_p-bool",
+   "protocol": "messages",
+   "request": {
+    "model": "deepseek-flash",
+    "messages": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_tokens": 5,
+    "thinking": {
+     "type": "disabled"
+    },
+    "top_p": true
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: top_p: invalid type: boolean `true`, expected f32 at line 1 column 146"
+  },
+  {
+   "case": "T-responses-input-int",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": 5,
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: input should be a string or a list of input items at line 1 column 38"
+  },
+  {
+   "case": "T-responses-input_0_content-int",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": 5
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: content should be a string or a list of content blocks at line 1 column 69"
+  },
+  {
+   "case": "T-responses-instructions-int",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    },
+    "instructions": 5
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: instructions: invalid type: integer `5`, expected a string at line 1 column 153"
+  },
+  {
+   "case": "T-responses-max_output_tokens-neg",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": -1,
+    "reasoning": {
+     "effort": "none"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_output_tokens: invalid value: integer `-1`, expected u32 at line 1 column 102"
+  },
+  {
+   "case": "T-responses-max_output_tokens-str",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": "5",
+    "reasoning": {
+     "effort": "none"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_output_tokens: invalid type: string \"5\", expected u32 at line 1 column 103"
+  },
+  {
+   "case": "T-responses-model-int",
+   "protocol": "responses",
+   "request": {
+    "model": 123,
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    }
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: model: invalid type: integer `123`, expected a string at line 1 column 13"
+  },
+  {
+   "case": "T-responses-reasoning-str",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": "high"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: reasoning: invalid type: string \"high\", expected struct ResponsesApiReasoningConfig at line 1 column 122"
+  },
+  {
+   "case": "T-responses-reasoning_effort-int",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": 5
+    }
+   },
+   "status": 400,
+   "message": "Failed to parse the request body as JSON: reasoning.effort: expected value at line 1 column 128"
+  },
+  {
+   "case": "T-responses-stream-str",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    },
+    "stream": "true"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stream: invalid type: string \"true\", expected a boolean at line 1 column 152"
+  },
+  {
+   "case": "T-responses-temperature-str",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    },
+    "temperature": "0.5"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"0.5\", expected f32 at line 1 column 156"
+  },
+  {
+   "case": "T-responses-text-str",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    },
+    "text": "x"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: text: invalid type: string \"x\", expected struct ResponsesApiTextConfig at line 1 column 147"
+  },
+  {
+   "case": "T-responses-tools-str",
+   "protocol": "responses",
+   "request": {
+    "model": "deepseek-flash",
+    "input": [
+     {
+      "role": "user",
+      "content": "Say hi."
+     }
+    ],
+    "max_output_tokens": 5,
+    "reasoning": {
+     "effort": "none"
+    },
+    "tools": "x"
+   },
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools: invalid type: string \"x\", expected a sequence at line 1 column 148"
+  },
+  {
+   "case": "P2-C1-chat-temperature-str",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"1\", expected f32 at line 1 column 147",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "temperature": "1"
+   }
+  },
+  {
+   "case": "P2-C2-chat-max_tokens-neg",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid value: integer `-1`, expected u32 at line 1 column 44",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": -1,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C3-chat-tools0-function-str",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools[0].function: invalid type: string \"get_weather\", expected struct RequestFunctionObject at line 1 column 185",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": "get_weather"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C4-chat-user-content-int",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 1 column 126",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 123
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C4b-chat-second-user-content-int",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[2]: content should be a string or a list at line 1 column 204",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     },
+     {
+      "role": "assistant",
+      "content": "hello"
+     },
+     {
+      "role": "user",
+      "content": 123
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C5-messages-max_tokens-str",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"20\", expected u32 at line 1 column 46",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": "20",
+    "messages": [
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P2-C6-responses-input-int",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: input should be a string or a list of input items at line 1 column 40",
+   "request": {
+    "model": "deepseek-flash",
+    "input": 123,
+    "max_output_tokens": 20
+   }
+  },
+  {
+   "case": "P2-C7-chat-temperature-str-multiline",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"1\", expected f32 at line 13 column 20",
+   "body": "{\n  \"model\": \"deepseek-flash\",\n  \"max_tokens\": 20,\n  \"thinking\": {\n    \"type\": \"disabled\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"hi\"\n    }\n  ],\n  \"temperature\": \"1\"\n}"
+  },
+  {
+   "case": "P2-C8-chat-user-content-int-multiline",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 12 column 3",
+   "body": "{\n  \"model\": \"deepseek-flash\",\n  \"max_tokens\": 20,\n  \"thinking\": {\n    \"type\": \"disabled\"\n  },\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": 123\n    }\n  ]\n}"
+  },
+  {
+   "case": "P2-C9-chat-first-of-three-content-int",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 1 column 127",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 123
+     },
+     {
+      "role": "assistant",
+      "content": "x"
+     },
+     {
+      "role": "user",
+      "content": "hi"
+     }
+    ]
+   }
+  },
+  {
+   "case": "EDGE-E2-messages-reminder-last-and-max_tokens-str",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"5\", expected u32 at line 1 column 45",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": \"5\", \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"latest_reminder\", \"content\": \"2026-12-04,Friday,Singapore,Web,English\"}]}"
+  },
+  {
+   "case": "EDGE-E2b-messages-bad-reminder-fields-and-temperature-str",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"x\", expected f32 at line 1 column 200",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\", \"content\": \"2026-12-04\"}, {\"role\": \"user\", \"content\": \"hi\"}], \"temperature\": \"x\"}"
+  },
+  {
+   "case": "EDGE-E3-messages-reminder-ok-and-assistant-content-int",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[2].content: expected a string or a list at line 1 column 245",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\", \"content\": \"2026-12-04,Friday,Singapore,Web,English\"}, {\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": 5}, {\"role\": \"user\", \"content\": \"hi\"}]}"
+  },
+  {
+   "case": "EDGE-E3b-chat-reminder-last-and-max_tokens-str",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"5\", expected u32 at line 1 column 45",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": \"5\", \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"latest_reminder\", \"content\": \"2026-12-04,Friday,Singapore,Web,English\"}]}"
+  },
+  {
+   "case": "EDGE-E5-chat-messages0-number",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: invalid type: integer `5`, expected internally tagged enum ChatCompletionRequestMessage at line 1 column 93",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [5]}"
+  },
+  {
+   "case": "EDGE-E8-chat-unicode-before-fault",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"x\", expected f32 at line 1 column 192",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"\\u65e5\\u672c\\u8a9e\\u306e\\u30c6\\u30ad\\u30b9\\u30c8\"}], \"temperature\": \"x\"}"
+  },
+  {
+   "case": "EDGE-E10-chat-tools-function-str-2",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools[0].function: invalid type: integer `5`, expected struct RequestFunctionObject at line 1 column 172",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"type\": \"function\", \"function\": 5}]}"
+  },
+  {
+   "case": "P3-1a-responses-reminder-valid",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: unknown variant `latest_reminder`, expected one of `user`, `assistant`, `system`, `developer` at line 1 column 260",
+   "request": {
+    "model": "deepseek-flash",
+    "max_output_tokens": 20,
+    "reasoning": {
+     "effort": "none"
+    },
+    "input": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-1b-responses-reminder-bad-fields",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: unknown variant `latest_reminder`, expected one of `user`, `assistant`, `system`, `developer` at line 1 column 231",
+   "request": {
+    "model": "deepseek-flash",
+    "max_output_tokens": 20,
+    "reasoning": {
+     "effort": "none"
+    },
+    "input": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-1c-responses-reminder-last",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: unknown variant `latest_reminder`, expected one of `user`, `assistant`, `system`, `developer` at line 1 column 260",
+   "request": {
+    "model": "deepseek-flash",
+    "max_output_tokens": 20,
+    "reasoning": {
+     "effort": "none"
+    },
+    "input": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-2a-chat-reminder-between-tool_calls-and-tool",
+   "protocol": "chat",
+   "status": 400,
+   "message": "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (insufficient tool messages following tool_calls message)",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_date",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "2026-12-04"
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_date",
+       "parameters": {
+        "type": "object",
+        "properties": {}
+       }
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-2c-chat-reminder-between-tool_calls-and-user-no-result",
+   "protocol": "chat",
+   "status": 400,
+   "message": "An assistant message with 'tool_calls' must be followed by tool messages responding to each 'tool_call_id'. (insufficient tool messages following tool_calls message)",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+       {
+        "id": "call_1",
+        "type": "function",
+        "function": {
+         "name": "get_date",
+         "arguments": "{}"
+        }
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ],
+    "tools": [
+     {
+      "type": "function",
+      "function": {
+       "name": "get_date",
+       "parameters": {
+        "type": "object",
+        "properties": {}
+       }
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-2d-messages-reminder-between-tool_use-and-tool_result",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_1. Each `tool_use` block must have a corresponding `tool_result` block in the next message.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_date",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "2026-12-04"
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "get_date",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-2f-messages-reminder-before-tool_result-plus-text",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.2: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_1. Each `tool_use` block must have a corresponding `tool_result` block in the next message.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": [
+       {
+        "type": "tool_use",
+        "id": "toolu_1",
+        "name": "get_date",
+        "input": {}
+       }
+      ]
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "user",
+      "content": [
+       {
+        "type": "tool_result",
+        "tool_use_id": "toolu_1",
+        "content": "2026-12-04"
+       },
+       {
+        "type": "text",
+        "text": "Thanks."
+       }
+      ]
+     }
+    ],
+    "tools": [
+     {
+      "name": "get_date",
+      "input_schema": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3a-chat-bad-fields-0-and-3",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0].content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3b-chat-placement-0-and-3",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0]': a message with role 'latest_reminder' must be immediately followed by a message with role 'user'.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3c-chat-content-int-0-and-3",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: content should be a string or a list at line 1 column 125",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 1
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "user",
+      "content": 2
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-3d-messages-bad-fields-0-and-3",
+   "protocol": "messages",
+   "status": 400,
+   "message": "Invalid 'messages.0.content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3e-messages-placement-0-and-3",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.0: a `latest_reminder` message must be immediately followed by a `user` message",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3f-messages-content-int-0-and-3",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].content: expected a string or a list at line 1 column 123",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": 1
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "user",
+      "content": 2
+     }
+    ]
+   }
+  },
+  {
+   "case": "P3-3g-chat-placement-3-bad-fields-0",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0].content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3h-messages-placement-3-bad-fields-0",
+   "protocol": "messages",
+   "status": 400,
+   "message": "Invalid 'messages.0.content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3i-chat-bad-fields-0-placement-0-wrong",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[1].content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3j-chat-placement-0-bad-fields-3",
+   "protocol": "chat",
+   "status": 400,
+   "message": "Invalid 'messages[0]': a message with role 'latest_reminder' must be immediately followed by a message with role 'user'.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3k-messages-placement-0-bad-fields-3",
+   "protocol": "messages",
+   "status": 400,
+   "message": "messages.0: a `latest_reminder` message must be immediately followed by a `user` message",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04,Friday,Singapore,Web,English"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  },
+  {
+   "case": "P3-3l-messages-bad-fields-and-placement-same",
+   "protocol": "messages",
+   "status": 400,
+   "message": "Invalid 'messages.1.content': latest_reminder must have at least 5 comma-separated fields, got 1. Expected '<date>,<weekday>,<location>,<platform>,<language>' (e.g. '2026-11-09,Monday,Singapore,Web,English'): date in YYYY-MM-DD, weekday of that date in the reminder language, location may be empty, platform 'App' or 'Web', language a supported native language name.",
+   "request": {
+    "model": "deepseek-flash",
+    "max_tokens": 20,
+    "thinking": {
+     "type": "disabled"
+    },
+    "messages": [
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     },
+     {
+      "role": "latest_reminder",
+      "content": "2026-12-04"
+     },
+     {
+      "role": "assistant",
+      "content": "OK."
+     },
+     {
+      "role": "user",
+      "content": "What is today's date? Answer with the date only."
+     }
+    ]
+   },
+   "served_model": true
+  }
+ ]
+}
