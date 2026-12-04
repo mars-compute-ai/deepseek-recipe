@@ -680,3 +680,22 @@ def test_the_first_of_a_duplicate_and_a_type_error_is_reported(backend, fields: 
     assert response.status_code == 422, response.text
     message = response.json()["error"]["message"]
     assert ("duplicate field `seed`" in message) == (fault == "duplicate")
+
+
+VENDOR_DUPLICATES = json.loads((Path(__file__).parent / "data" / "vendor_duplicates.json").read_text())["cases"]
+
+
+@pytest.mark.parametrize("case", VENDOR_DUPLICATES, ids=[case["case"] for case in VENDOR_DUPLICATES])
+def test_a_duplicate_key_gets_the_vendors_answer(case: dict) -> None:
+    """Each of the vendor's answers to a key given twice: 422 `duplicate field` on the objects it checks (the body,
+    thinking, stream_options, a tool's function, a Chat message and its tool calls, a Messages message, metadata,
+    reasoning), 200 elsewhere. The backend serves logit_bias, as the deployment does."""
+    backend = MockBackend(tokenizer=TOKENIZER, token_interval_seconds=0.0, is_serving_sampling_adjustments=True,
+                          vocab_size=129280)
+    body = case["body"]
+    if case["status"] == 200:
+        body = body.replace('"deepseek-flash"', json.dumps(MODEL))
+    response = post_raw(backend, MAP_VENDOR_PROTOCOLS[case["protocol"]], body.encode())
+    assert response.status_code == case["status"], response.text
+    if case["message"] is not None:
+        assert response.json()["error"]["message"] == case["message"]

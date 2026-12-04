@@ -1,0 +1,180 @@
+{
+ "source": "DeepSeek API (deepseek-flash), 12-04, 1b02675b's duplicate-field probe (review of #28); request ids removed. A 200 case is sent with the served model name; the bodies as sent.",
+ "cases": [
+  {
+   "case": "D01-chat-dup-unknown-root-field",
+   "protocol": "chat",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"foo\": 1, \"foo\": 2, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}"
+  },
+  {
+   "case": "D02-chat-dup-in-user-message",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: duplicate field `content` at line 1 column 141",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"a\", \"content\": \"b\"}]}"
+  },
+  {
+   "case": "D03-chat-dup-in-second-message",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[2]: duplicate field `content` at line 1 column 215",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": \"x\"}, {\"role\": \"user\", \"content\": \"a\", \"content\": \"b\"}]}"
+  },
+  {
+   "case": "D04-chat-dup-in-tool-parameters-properties",
+   "protocol": "chat",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\", \"properties\": {\"a\": {\"type\": \"string\"}, \"a\": {\"type\": \"integer\"}}}}}]}"
+  },
+  {
+   "case": "D05-chat-dup-in-tool-function",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools[0].function: duplicate field `name` at line 1 column 191",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"f\", \"name\": \"g\", \"parameters\": {\"type\": \"object\"}}}]}"
+  },
+  {
+   "case": "D06-chat-dup-logit_bias-key",
+   "protocol": "chat",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"logit_bias\": {\"1\": 1, \"1\": 2}}"
+  },
+  {
+   "case": "D07-chat-dup-response_format-schema-key",
+   "protocol": "chat",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"response_format\": {\"type\": \"json_schema\", \"json_schema\": {\"name\": \"s\", \"schema\": {\"type\": \"object\", \"type\": \"object\"}}}}"
+  },
+  {
+   "case": "D08-chat-dup-thinking-type",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: thinking: duplicate field `type` at line 1 column 84",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\", \"type\": \"enabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}"
+  },
+  {
+   "case": "D09-chat-dup-stream_options",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: stream_options: duplicate field `include_usage` at line 1 column 201",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"stream\": true, \"stream_options\": {\"include_usage\": true, \"include_usage\": false}}"
+  },
+  {
+   "case": "D10-chat-dup-tool_choice-object",
+   "protocol": "chat",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\"}}}], \"tool_choice\": {\"type\": \"function\", \"type\": \"function\", \"function\": {\"name\": \"f\"}}}"
+  },
+  {
+   "case": "D11-chat-dup-in-tool_calls",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[1]: duplicate field `id` at line 1 column 275",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": null, \"tool_calls\": [{\"id\": \"c1\", \"id\": \"c2\", \"type\": \"function\", \"function\": {\"name\": \"f\", \"arguments\": \"{}\"}}]}, {\"role\": \"tool\", \"tool_call_id\": \"c2\", \"content\": \"ok\"}], \"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"type\": \"object\"}}}]}"
+  },
+  {
+   "case": "D12-chat-type-error-then-dup",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"x\", expected f32 at line 1 column 97",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"temperature\": \"x\", \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"top_p\": 1, \"top_p\": 1}"
+  },
+  {
+   "case": "D13-chat-dup-then-type-error",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: duplicate field `top_p` at line 1 column 98",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"top_p\": 1, \"top_p\": 1, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"temperature\": \"x\"}"
+  },
+  {
+   "case": "D14-chat-dup-messages",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: duplicate field `messages` at line 1 column 105",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [], \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}"
+  },
+  {
+   "case": "D15-messages-dup-in-message",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: duplicate field `content` at line 1 column 134",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"a\", \"content\": \"b\"}]}"
+  },
+  {
+   "case": "D16-messages-dup-in-text-block",
+   "protocol": "messages",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"a\", \"text\": \"b\"}]}]}"
+  },
+  {
+   "case": "D17-messages-dup-in-tool_use-input",
+   "protocol": "messages",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"id\": \"t1\", \"name\": \"f\", \"input\": {\"a\": 1, \"a\": 2}}]}, {\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"t1\", \"content\": \"ok\"}]}], \"tools\": [{\"name\": \"f\", \"input_schema\": {\"type\": \"object\"}}]}"
+  },
+  {
+   "case": "D18-messages-dup-in-input_schema",
+   "protocol": "messages",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"name\": \"f\", \"input_schema\": {\"type\": \"object\", \"type\": \"object\"}}]}"
+  },
+  {
+   "case": "D19-messages-dup-metadata-user_id",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: metadata: duplicate field `user_id` at line 1 column 166",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"metadata\": {\"user_id\": \"a\", \"user_id\": \"b\"}}"
+  },
+  {
+   "case": "D20-messages-dup-system-block-text",
+   "protocol": "messages",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"system\": [{\"type\": \"text\", \"text\": \"a\", \"text\": \"b\"}], \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}]}"
+  },
+  {
+   "case": "D21-responses-dup-in-input-item",
+   "protocol": "responses",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_output_tokens\": 5, \"input\": [{\"role\": \"user\", \"content\": \"a\", \"content\": \"b\"}]}"
+  },
+  {
+   "case": "D22-responses-dup-reasoning-effort",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: reasoning: duplicate field `effort` at line 1 column 92",
+   "body": "{\"model\": \"deepseek-flash\", \"max_output_tokens\": 5, \"reasoning\": {\"effort\": \"none\", \"effort\": \"low\"}, \"input\": \"hi\"}"
+  },
+  {
+   "case": "D23-responses-dup-root-input",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: duplicate field `input` at line 1 column 73",
+   "body": "{\"model\": \"deepseek-flash\", \"max_output_tokens\": 5, \"input\": \"a\", \"input\": \"b\"}"
+  },
+  {
+   "case": "D24-chat-dup-unknown-key-in-message",
+   "protocol": "chat",
+   "status": 200,
+   "message": null,
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\", \"foo\": 1, \"foo\": 2}]}"
+  },
+  {
+   "case": "D25-chat-dup-model-pretty",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: duplicate field `model` at line 3 column 9",
+   "body": "{\n  \"model\": \"deepseek-flash\",\n  \"model\": \"deepseek-flash\",\n  \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}],\n  \"max_tokens\": 5\n}"
+  }
+ ]
+}

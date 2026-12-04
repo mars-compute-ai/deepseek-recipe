@@ -158,23 +158,39 @@ class BodyErrors:
                 _, end_message = locator.span(region)
                 if self._protocol_name == "chat_completions":
                     return self._data_error(self._path_text(region), text, locator, locator.after_separator(end_message))
-                shown = [*region, "content"] if list_path[2:3] == ["content"] else region
-                return self._data_error(self._path_text(shown), text, locator, end_message)
+                # a Messages message is checked as an object of its own, like the body: just after the second key
+                return self._data_error(self._path_text(region), text, locator, end)
             _, end_field = locator.span(region[:1])
             return self._data_error(self._path_text(region[:1]), text, locator, locator.after_field(end_field))
         except (ValueError, IndexError, KeyError):
             return None
 
-    # objects whose keys are data, not fields: JSON schemas, token biases, a tool call's input
-    SET_FREE_FORM_KEYS = {"parameters", "input_schema", "schema", "properties", "logit_bias"}
+    # the objects DeepSeek's API was seen to refuse a duplicate field in (1b02675b's probe of 25 bodies, review of
+    # #28): their shapes, an int standing for any array index. Elsewhere it serves the body, through a value serde
+    # reads whole or untagged (a content or system block, a Responses input item, Chat's tool_choice object) or a
+    # free-form map (a schema, logit_bias, a tool call's input), so a duplicate there is let through.
+    MAP_DUPLICATE_OBJECTS = {
+        "chat_completions": [[], ["thinking"], ["stream_options"], ["tools", 0, "function"], ["messages", 0],
+                             ["messages", 0, "tool_calls", 0]],
+        "messages": [[], ["thinking"], ["metadata"], ["messages", 0]],
+        "responses": [[], ["reasoning"]],
+    }
+
+    def _is_duplicate_object(self, list_path: list) -> bool:
+        """Whether the object at `list_path` is one whose duplicate fields the vendor refuses."""
+        for list_shape in self.MAP_DUPLICATE_OBJECTS[self._protocol_name]:
+            if len(list_shape) == len(list_path) and all(
+                isinstance(step, int) if isinstance(shape, int) else step == shape
+                for shape, step in zip(list_shape, list_path)
+            ):
+                return True
+        return False
 
     def _is_field(self, root, list_path: list, key: str, baseline: str) -> bool:
-        """Whether `key` of the object at `list_path` is a field the request type knows: whether a value it could
-        never take there changes the recipe's answer. A free-form object's keys never are."""
-        if any(step in self.SET_FREE_FORM_KEYS for step in list_path if isinstance(step, str)):
-            return False
-        is_tool_input = list_path[:1] == ["messages"] and list_path[2:3] == ["content"] and list_path[4:5] == ["input"]
-        if self._protocol_name == "messages" and is_tool_input:
+        """Whether `key` of the object at `list_path` is a field whose duplicate the vendor refuses: the object is one
+        it was seen to check, and the key a field the request type knows there, which a value it could never take
+        shows by changing the recipe's answer. An unknown key is ignored, given twice or not."""
+        if not self._is_duplicate_object(list_path):
             return False
         if self._num_parses >= self.MAX_PARSES:
             return False
