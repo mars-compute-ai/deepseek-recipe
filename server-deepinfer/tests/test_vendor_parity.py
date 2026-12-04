@@ -21,9 +21,10 @@ QUESTION = "How many positive divisors does 3600 have? Give the number."
 class ThinkingBackend(MockBackend):
     """The mock, answering a thinking-mode request with a thinking text before the answer, and keeping requests."""
 
-    def __init__(self) -> None:
+    def __init__(self, thinking: str = THINKING) -> None:
         super().__init__(tokenizer=TOKENIZER, token_interval_seconds=0.0)
         self.list_requests: list[GenerationRequest] = []
+        self._thinking = thinking
 
     async def generate(self, request: GenerationRequest):
         self.list_requests.append(request)
@@ -31,7 +32,7 @@ class ThinkingBackend(MockBackend):
             prompt_usage=PromptUsage(prompt_tokens=request.prompt_tokens, prompt_cache_hit_tokens=0),
             system_fingerprint=request.system_fingerprint,
         )
-        text = f"{THINKING}</think>{ANSWER}" if request.starts_in_reasoning else ANSWER
+        text = f"{self._thinking}</think>{ANSWER}" if request.starts_in_reasoning else ANSWER
         for token_id in TOKENIZER.encode(text):
             yield InferenceChunk.tokens([token_id])
         yield InferenceChunk.finish(finish_reason=InferenceFinishReason.Stop)
@@ -77,12 +78,12 @@ def test_the_vendor_column_of_its_own_body(backend) -> None:
     assert (found.path, found.line, found.column) == ("thinking.type", 1, 198)
 
 
-def test_a_value_found_at_two_places_keeps_the_400(backend) -> None:
-    """When the unknown value also occurs elsewhere, its place is not known, so the recipe's 400 stands."""
+def test_an_unknown_value_also_in_the_text_is_found_at_its_field(backend) -> None:
+    """The unknown value also appears as message text: the 422 still names thinking.type."""
     map_body = {"model": MODEL, "messages": [{"role": "user", "content": "auto"}], "thinking": {"type": "auto"}}
     response = post_raw(backend, "chat_completions", json.dumps(map_body).encode())
-    assert response.status_code == 400
-    assert response.json()["error"]["code"] is None
+    assert response.status_code == 422, response.text
+    assert "thinking.type: unknown variant `auto`" in response.json()["error"]["message"]
 
 
 def test_body_locator_paths_and_positions() -> None:
@@ -117,6 +118,84 @@ def test_messages_usage_without_thinking_has_no_details(backend) -> None:
     response = make_client(backend).post(MAP_PATHS["messages"], json=body)
     assert response.status_code == 200, response.text
     assert "output_tokens_details" not in response.json()["usage"]
+
+
+THINKING_MIXED = "先算 17*23：\n```python\nprint(17 * 23)  # 391\n```\n所以答案是 391。"
+
+
+@pytest.mark.parametrize("thinking", [THINKING, THINKING_MIXED], ids=["english", "chinese_and_code"])
+def test_messages_stream_reports_the_same_thinking_tokens(thinking: str) -> None:
+    """A streamed Messages answer in thinking mode ends with a message_delta whose usage carries thinking_tokens, the
+    count of the same answer as one body; message_start has none (vendor 2.5-messages-stream-thinking, 12-04 01:05Z).
+    The count follows the tokenizer, not one string."""
+    body = {"model": MODEL, "max_tokens": 4096, "messages": [{"role": "user", "content": QUESTION}]}
+    whole = make_client(ThinkingBackend(thinking)).post(MAP_PATHS["messages"], json=body)
+    assert whole.status_code == 200, whole.text
+    expected = {"thinking_tokens": len(TOKENIZER.encode(thinking))}
+    assert whole.json()["usage"]["output_tokens_details"] == expected
+    streamed = make_client(ThinkingBackend(thinking)).post(MAP_PATHS["messages"], json={**body, "stream": True})
+    assert streamed.status_code == 200, streamed.text
+    list_events = [json.loads(line[len("data: "):]) for line in streamed.text.splitlines() if line.startswith("data: ")]
+    map_by_type = {event["type"]: event for event in list_events}
+    assert "output_tokens_details" not in map_by_type["message_start"]["message"]["usage"]
+    usage = map_by_type["message_delta"]["usage"]
+    assert usage["output_tokens_details"] == expected
+    assert list(usage)[-1] == "output_tokens_details"
+
+
+def test_messages_stream_without_thinking_has_no_details(backend) -> None:
+    body = {"model": MODEL, "max_tokens": 64, "stream": True, "thinking": {"type": "disabled"},
+            "messages": [{"role": "user", "content": QUESTION}]}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    assert "output_tokens_details" not in response.text
+
+
+def test_the_auto_at_fault_is_found_beside_another_auto(backend) -> None:
+    """`tool_choice` "auto" beside `thinking.type` "auto": the 422 names thinking.type and its own position."""
+    map_body = {"model": MODEL, "messages": [{"role": "user", "content": QUESTION}], "tool_choice": "auto",
+                "tools": [{"type": "function", "function": {"name": "get_time"}}], "thinking": {"type": "auto"}}
+    body = json.dumps(map_body).encode()
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 422, response.text
+    message = response.json()["error"]["message"]
+    column = body.rindex(b'"auto"') + len(b'"auto"')
+    assert message.endswith(f"thinking.type: unknown variant `auto`, expected one of `adaptive`, `enabled`, "
+                            f"`disabled` at line 1 column {column}")
+
+
+def test_the_position_is_that_of_the_body_sent(backend) -> None:
+    """A Chat body with a developer message is rewritten for the recipe, but the 422 counts in the client's bytes."""
+    body = (b'{"model": "' + MODEL.encode() + b'", "messages": [{"role":"developer","content":"x"},'
+            b'{"role":"user","content":"y"}], "thinking": {"type":"auto"}}')
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 422, response.text
+    column = body.index(b'"auto"') + len(b'"auto"')
+    assert response.json()["error"]["message"].endswith(f"at line 1 column {column}")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"model":"m","messages":[],"thinking":{"type":"auto"},"x":' + b"[" * 100000 + b"]" * 100000 + b"}",
+        b'{"model":"m","messages":[],"thinking":{"type":"auto"},"x":"\xff"}',
+        b'{"model":"m","messages":[{"role":"developer","content":"x"}],"x":' + b"[" * 100000 + b"]" * 100000 + b"}",
+    ],
+    ids=["deep_nesting", "invalid_utf8", "developer_deep_nesting"],
+)
+def test_a_body_the_locator_cannot_read_keeps_a_4xx(backend, body: bytes) -> None:
+    response = post_raw(backend, "chat_completions", body)
+    assert 400 <= response.status_code < 500, response.text
+    assert not backend.list_requests
+
+
+def test_chat_developer_message_after_user_turns(backend) -> None:
+    """A developer message later in the conversation is a mid-conversation system message, which V4.1 renders."""
+    list_messages = [{"role": "user", "content": "a"}, {"role": "developer", "content": "Be brief."},
+                     {"role": "user", "content": "b"}]
+    response = make_client(backend).post(MAP_PATHS["chat_completions"],
+                                         json={"model": MODEL, "max_tokens": 16, "messages": list_messages})
+    assert response.status_code == 200, response.text
 
 
 def test_chat_developer_message_is_a_system_message(backend) -> None:
