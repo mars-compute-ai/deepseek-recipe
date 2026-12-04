@@ -701,6 +701,12 @@ class Service:
                 raise
             converted = protocol.request_type(forced.body).convert(options_conversion)
             tool_call_grammar = forced.grammar()
+        if protocol.name == "messages" and tool_call_grammar is None and not converted.conversation.thinking_mode:
+            # Messages `any` outside thinking mode forces a call, as DeepSeek's documents say; the recipe reads it as
+            # auto, and its prompt stays
+            forced = ForcedToolChoice.from_messages_any(body)
+            if forced is not None:
+                tool_call_grammar = forced.grammar()
         options = converted.inference_options
         output_constraint = self._messages_output_constraint(protocol, map_body, model)
         if tool_call_grammar is not None:

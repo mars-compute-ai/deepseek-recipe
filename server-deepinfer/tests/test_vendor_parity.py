@@ -379,6 +379,49 @@ def test_messages_any_stays_the_recipes_auto(backend) -> None:
     assert backend.list_requests[-1].tool_call_grammar is None
 
 
+MESSAGES_ANY_BODY = {"model": MODEL, "max_tokens": 64, "thinking": {"type": "disabled"},
+                     "messages": [{"role": "user", "content": WEATHER}], "tools": MESSAGES_TOOLS}
+
+
+def test_messages_any_forces_a_call_outside_thinking_mode(backend) -> None:
+    """Messages `any` without thinking: DeepSeek's documents say it "forces a tool call in non-thinking mode". The
+    recipe reads it as auto, and the model answered text (self-test case 15.50, 4 December 2026). The prompt stays the
+    auto prompt; from the first token a grammar admits only a call to one of the client tools."""
+    response = make_client(backend).post(MAP_PATHS["messages"], json={**MESSAGES_ANY_BODY, "tool_choice": {"type": "any"}})
+    assert response.status_code == 200, response.text
+    request = backend.list_requests[-1]
+    assert not request.starts_in_reasoning
+    grammar = request.tool_call_grammar
+    assert grammar.startswith(f'root ::= "\\n\\n<{DSML} calls>\\n" invokes')
+    assert 'invokes ::= invoke ("\\n" invoke)*' in grammar
+    for name in ["get_weather", "get_time"]:
+        assert f'invoke name=\\"{name}\\"' in grammar
+    body = response.json()
+    assert [block["type"] for block in body["content"]] == ["tool_use"]
+    assert (body["content"][0]["name"], body["stop_reason"]) == ("get_time", "tool_use")
+    reference = make_client(backend).post(MAP_PATHS["messages"], json={**MESSAGES_ANY_BODY, "tool_choice": {"type": "auto"}})
+    assert reference.status_code == 200, reference.text
+    assert request.list_token_ids == backend.list_requests[-1].list_token_ids
+    assert backend.list_requests[-1].tool_call_grammar is None
+
+
+def test_messages_any_without_parallel_calls_allows_one(backend) -> None:
+    """`disable_parallel_tool_use` keeps the block to one call, as for a named tool."""
+    tool_choice = {"type": "any", "disable_parallel_tool_use": True}
+    response = make_client(backend).post(MAP_PATHS["messages"], json={**MESSAGES_ANY_BODY, "tool_choice": tool_choice})
+    assert response.status_code == 200, response.text
+    assert "invokes ::= invoke\n" in backend.list_requests[-1].tool_call_grammar
+
+
+def test_messages_any_without_tools_forces_nothing(backend) -> None:
+    """No tool to call: `any` stays the recipe's auto."""
+    response = make_client(backend).post(
+        MAP_PATHS["messages"], json={**MESSAGES_ANY_BODY, "tools": [], "tool_choice": {"type": "any"}}
+    )
+    assert response.status_code == 200, response.text
+    assert backend.list_requests[-1].tool_call_grammar is None
+
+
 def test_responses_required_with_another_kind_of_tool_keeps_the_refusal(backend) -> None:
     """Responses `required` with a tool a forced call could not name: the recipe's 400 stands."""
     tools = [*RESPONSES_TOOLS, {"type": "web_search"}]

@@ -90,6 +90,37 @@ class ForcedToolChoice:
         return cls(json.dumps(map_body).encode(), list_tools, is_parallel)
 
     @classmethod
+    def from_messages_any(cls, body: bytes) -> "ForcedToolChoice | None":
+        """A Messages body with `tool_choice` any, as a call forced over all its client tools, or None.
+
+        DeepSeek's documents say `any` "forces a tool call in non-thinking mode"; the recipe reads it as auto in every
+        mode, so the model may answer text. The caller uses this outside thinking mode only, where the answer starts
+        after the prompt's `</think>`, so the grammar holds from the first token. The body is not rewritten: the
+        recipe's auto prompt is the prompt. A body with a tool other than a client tool is left to the recipe.
+
+        Args:
+            body: the request body
+        """
+        try:
+            map_body = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(map_body, dict) or not isinstance(map_body.get("tools"), list):
+            return None
+        tool_choice = map_body.get("tool_choice")
+        if not isinstance(tool_choice, dict) or tool_choice.get("type") != "any":
+            return None
+        list_defined = [
+            tool for tool in map_body["tools"] if isinstance(tool, dict) and tool.get("type") in (None, "custom")
+        ]
+        if len(list_defined) != len(map_body["tools"]):
+            return None
+        list_tools = cls._tools(list_defined, "input_schema", None)
+        if not list_tools:
+            return None
+        return cls(body, list_tools, not tool_choice.get("disable_parallel_tool_use", False))
+
+    @classmethod
     def _rewrite_chat(cls, map_body: dict, tool_choice) -> tuple[list[ForcedTool], bool] | None:
         list_defined = [
             (tool.get("function") or {}) for tool in map_body["tools"]
@@ -131,7 +162,8 @@ class ForcedToolChoice:
     def _rewrite_messages(cls, map_body: dict, tool_choice) -> tuple[list[ForcedTool], bool] | None:
         if not isinstance(tool_choice, dict):
             return None
-        # the recipe reads `any` as auto in every mode, so only a named tool is refused in thinking mode
+        # the recipe reads `any` as auto in every mode, so only a named tool is refused in thinking mode (`any`
+        # outside thinking mode is forced by `from_messages_any`)
         if tool_choice.get("type") != "tool":
             return None
         list_defined = [
