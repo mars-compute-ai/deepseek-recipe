@@ -58,7 +58,7 @@ class WarmupReport:
         list_prefill_lengths: the prompt lengths prefilled on every prompt rank
         decode_batch: the requests per decode rank of the decode wave
         seconds: how long the warm-up took, None until it ends
-        detail: why it failed, empty otherwise
+        detail: why it failed, or under P/D why images were turned off; empty otherwise
     """
 
     state: str
@@ -300,7 +300,8 @@ class DeepInferBackend(InferenceBackend):
         Under P/D, also every completion rank's engine must have reported that it takes image token ids. A completion
         engine rebuilds a handed-off request from its prompt token ids, and one without that support dropped a vision
         prompt and failed its rank, stalling its EP group (8xB300 3P+5D, 2 December 2026; fixed in DeepInfer 59c22ea).
-        Until the ranks report, P/D serves no images; requests get 503 then anyway.
+        Until the ranks report, P/D serves no images; the service answers an image request 503 then, as every request.
+        A failed image warm-up under P/D turns images off.
         """
         if not self._is_serving_images:
             return False
@@ -629,13 +630,23 @@ class DeepInferBackend(InferenceBackend):
         )
         if self.serves_images():
             phase_start = time.monotonic()
-            for side in self.WARMUP_IMAGE_SIDES:
-                await asyncio.gather(*(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)))
-            logging.getLogger(self.LOGGER_NAME).info(
-                json.dumps(
-                    {"warmup": "image", "sides": list(self.WARMUP_IMAGE_SIDES), "seconds": round(time.monotonic() - phase_start, 2)}
+            try:
+                for side in self.WARMUP_IMAGE_SIDES:
+                    await asyncio.gather(*(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)))
+            except BackendError as error:
+                if not self._is_pd:
+                    raise
+                # under P/D the image requests go through a handoff: one that fails here would fail every image request,
+                # so images are turned off and the warm-up goes on, the prefix cache's phase included
+                self._is_completion_taking_images = False
+                self._warmup_report.detail = f"images turned off: the image warm-up failed under P/D: {error}"
+                logging.getLogger(self.LOGGER_NAME).warning(json.dumps({"warmup": "image", "failed": str(error), "images": "off"}))
+            else:
+                logging.getLogger(self.LOGGER_NAME).info(
+                    json.dumps(
+                        {"warmup": "image", "sides": list(self.WARMUP_IMAGE_SIDES), "seconds": round(time.monotonic() - phase_start, 2)}
+                    )
                 )
-            )
         if os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1":
             phase_start = time.monotonic()
             list_hit_seconds = await asyncio.gather(*(self._warm_up_prefix_cache(rng) for _ in range(num_ranks)))

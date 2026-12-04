@@ -226,6 +226,10 @@ class FakeSamplingParams:
         self.map_kwargs = map_kwargs
 
 
+class AbsentAttribute:
+    """Marks a FakeEngine attribute an older engine lacks; FakeEngine reads it as missing."""
+
+
 class FakeEngine:
     """An engine that records what it is given and returns the outputs a test queues for its next step."""
 
@@ -236,6 +240,8 @@ class FakeEngine:
         self.queue_steps: queue.Queue = queue.Queue()
         self.list_admitted: list = []
         self.list_rejected: list = []
+        # tied to the processor for this fake only: a real completion rank of a vision model has no processor (the
+        # prompt rank encodes images) and still takes image token ids; tests of that case set the flag themselves
         self.accepts_image_tokens = has_multimodal
         self.is_dropping = False
         self.list_self_aborts: list[str] = []
@@ -262,6 +268,12 @@ class FakeEngine:
             return self.queue_steps.get_nowait()
         except queue.Empty:
             return []
+
+    def __getattribute__(self, name: str):
+        value = object.__getattribute__(self, name)
+        if isinstance(value, AbsentAttribute):
+            raise AttributeError(name)
+        return value
 
     def take_admitted(self) -> list:
         list_admitted, self.list_admitted = self.list_admitted, []
@@ -321,8 +333,16 @@ def run_rank(monkeypatch: pytest.MonkeyPatch):
     map_environ = dict(os.environ)
     list_harnesses = []
 
-    def start(role: str = EngineRank.ROLE_OFF, has_multimodal: bool = True, max_top_logprobs: int = 1024) -> RankHarness:
+    def start(
+        role: str = EngineRank.ROLE_OFF,
+        has_multimodal: bool = True,
+        max_top_logprobs: int = 1024,
+        list_absent: tuple[str, ...] = (),
+    ) -> RankHarness:
         engine = FakeEngine(has_multimodal)
+        for name in list_absent:
+            # an older engine without this attribute or method
+            setattr(engine, name, AbsentAttribute())
         module_config = types.ModuleType("_config")
         module_config.setup_common_env = lambda **map_kwargs: None
         module_config.create_llm = lambda *args, **map_kwargs: types.SimpleNamespace(llm_engine=engine)
@@ -441,6 +461,18 @@ def test_completion_rank_ends_a_rejected_handoff_alone(run_rank) -> None:
     [ended] = [event for event in list_events if isinstance(event, TokenEvent) and event.request_id == "bad"]
     assert (ended.is_finished, ended.finish_reason) == (True, EngineRank.FINISH_ADD_REFUSED)
     assert "out of range" in ended.detail
+    harness.engine.list_admitted = [types.SimpleNamespace(request_id="good", output_token_ids=[9], prompt_len=5)]
+    harness.events(lambda event: isinstance(event, TokenEvent) and event.request_id == "good")
+
+
+def test_a_rank_whose_engine_predates_the_image_and_rejection_fields(run_rank) -> None:
+    """An engine without accepts_image_tokens (before DeepInfer 59c22ea) reports False, and a completion rank whose
+    engine has no take_rejected (before DeepInfer #11) still admits and decodes."""
+    harness = run_rank(
+        role=EngineRank.ROLE_COMPLETION, has_multimodal=False, list_absent=("accepts_image_tokens", "take_rejected")
+    )
+    [status] = [event for event in harness.events(lambda event: isinstance(event, RankStatus)) if isinstance(event, RankStatus)]
+    assert status.accepts_image_tokens is False
     harness.engine.list_admitted = [types.SimpleNamespace(request_id="good", output_token_ids=[9], prompt_len=5)]
     harness.events(lambda event: isinstance(event, TokenEvent) and event.request_id == "good")
 
@@ -832,8 +864,11 @@ def test_an_image_before_the_ranks_report_is_a_503(monkeypatch: pytest.MonkeyPat
     assert make_client(backend).post("/v1/chat/completions", json=CHAT_BASE).status_code == 503
 
 
+@pytest.mark.parametrize("is_logprobs", [False, True], ids=["plain", "logprobs"])
 @pytest.mark.parametrize("is_stream", [False, True], ids=["body", "stream"])
-def test_a_rejected_handoff_ends_its_response_without_tokens(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, is_stream: bool) -> None:
+def test_a_rejected_handoff_ends_its_response_without_tokens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, is_stream: bool, is_logprobs: bool
+) -> None:
     """What a client sees when the completion rank rejects the handoff: the 200 and its headers have already gone out,
     no token was sent (under P/D the first token the client sees is the completion rank's admission), and the body
     ends without a final chunk or a complete JSON body. The next request is served."""
@@ -844,10 +879,14 @@ def test_a_rejected_handoff_ends_its_response_without_tokens(monkeypatch: pytest
     try:
         client = make_client(backend)
         try:
-            response = client.post("/v1/chat/completions", json={**CHAT_BASE, "stream": is_stream})
+            map_logprobs = {"logprobs": True, "top_logprobs": 2} if is_logprobs else {}
+            start = time.monotonic()
+            response = client.post("/v1/chat/completions", json={**CHAT_BASE, "stream": is_stream, **map_logprobs})
         except BackendError as error:
             # the TestClient re-raises what ends the response; a real client sees the connection close
             assert "ADD_REFUSED" in str(error)
+            # the prompt rank's log probabilities wait for no admitted token: the end is released at once
+            assert time.monotonic() - start < DeepInferBackend.HANDOFF_LOGPROBS_TIMEOUT_SECONDS / 3
         else:
             assert response.status_code == 200
             assert '"content"' not in response.text and "[DONE]" not in response.text
