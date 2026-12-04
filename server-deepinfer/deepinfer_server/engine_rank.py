@@ -50,6 +50,7 @@ class AddCommand:
         use_decode_writeback: False when no next prompt repeats the answer, so it is not written back
         list_image_bytes: the encoded images the prompt's image placeholders refer to, in order
         list_image_sizes: (width, height) of each image as encoded, which sets its image tokens
+        is_logprobs: whether the rank reports each token's log probability and top alternatives
     """
 
     request_id: str
@@ -60,6 +61,7 @@ class AddCommand:
     use_decode_writeback: bool = True
     list_image_bytes: tuple[bytes, ...] = ()
     list_image_sizes: tuple[tuple[int, int], ...] = ()
+    is_logprobs: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,22 @@ class AbortCommand:
     """
 
     request_id: str
+
+
+@dataclass(frozen=True)
+class LogprobsCommand:
+    """Under P/D, tells a completion rank whether to report a request's log probabilities.
+
+    The request's AddCommand goes to its prompt rank only, and DeepInfer's SamplingParams carries
+    top_logprobs but no flag for `logprobs` alone, so the completion rank learns it from the service.
+
+    Attributes:
+        request_id: the service's request id
+        is_wanted: True before the request is added, False once it has ended
+    """
+
+    request_id: str
+    is_wanted: bool
 
 
 @dataclass(frozen=True)
@@ -108,12 +126,22 @@ class FlushEvent:
 class TokenEvent:
     """One generated token, or the end of a request.
 
+    Under P/D a prompt rank samples the first token and a completion rank reports it when it admits
+    the request (is_admitted), without its log probabilities; for a request that asked for them, the
+    prompt rank reports them in an is_handed_off event of the same token, which is not a token of
+    its own, and the backend joins the two.
+
     Attributes:
         request_id: the service's request id
         token_id: the token, or None for an end without a new token
         is_finished: whether the request ended with this event
         finish_reason: the engine's reason when it ended
-        prompt_len: the prompt length the engine counted
+        prompt_len: the prompt length the engine counted, image tokens included
+        logprob: the token's log probability, for a request that asked for them
+        list_top_logprobs: the request's top_logprobs most likely (token_id, logprob) alternatives
+        is_admitted: a token the prompt rank sampled, reported by the completion rank that admitted the request
+        is_handed_off: the log probabilities of a token a prompt rank sampled and handed off, not a token itself
+        detail: why the rank ended the request, for an end the engine did not report
     """
 
     request_id: str
@@ -121,6 +149,11 @@ class TokenEvent:
     is_finished: bool
     finish_reason: str
     prompt_len: int
+    logprob: float | None = None
+    list_top_logprobs: list[tuple[int, float]] | None = None
+    is_admitted: bool = False
+    is_handed_off: bool = False
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -132,12 +165,14 @@ class RankStatus:
         state: ready, or failed
         detail: the traceback of a failure
         pd_role: the rank's instance: off, prompt or completion
+        max_top_logprobs: the most top_logprobs the rank's sampler returns (DEEPINFER_MAX_TOP_LOGPROBS)
     """
 
     dp_rank: int
     state: str
     detail: str
     pd_role: str = "off"
+    max_top_logprobs: int = 0
 
 
 class EngineRank:
@@ -158,6 +193,9 @@ class EngineRank:
     STATE_READY = "ready"
     STATE_FAILED = "failed"
     COMMAND_BATCH_MAX = 256
+    # ends a rank reports itself, for requests the engine refused, dropped or aborted without an output of its own
+    FINISH_ADD_REFUSED = "ADD_REFUSED"
+    FINISH_ENGINE_ABORTED = "ENGINE_ABORTED"
 
     def __init__(
         self,
@@ -245,6 +283,7 @@ class EngineRank:
             gpu_memory_utilization=self._config.gpu_memory_utilization,
         )
         import numpy as np
+        from deepinfer import envs
         from deepinfer._C.engine import RequestOutput
         from deepinfer.sampling_params import SamplingParams
 
@@ -256,19 +295,40 @@ class EngineRank:
                 state=self.STATE_READY,
                 detail="",
                 pd_role=role,
+                max_top_logprobs=envs.DEEPINFER_MAX_TOP_LOGPROBS,
             )
         )
         is_prompt = role == self.ROLE_PROMPT
         is_completion = role == self.ROLE_COMPLETION
         set_live = set()
+        # the live requests whose tokens go out with their log probabilities
+        set_logprobs = set()
+        # live requests the engine aborted on its own, as it does when it cannot decode an image: it reports
+        # no output for them, so the rank ends them itself rather than leave them waiting
+        list_engine_aborted = []
+        engine_abort_request = engine.abort_request
+
+        def abort_request(request_id):
+            list_ids = [request_id] if isinstance(request_id, str) else list(request_id)
+            list_engine_aborted.extend(one_id for one_id in list_ids if one_id in set_live)
+            return engine_abort_request(request_id)
+
+        # the engine calls self.abort_request, so the instance attribute sees its own aborts as well as the rank's
+        engine.abort_request = abort_request
         while True:
             list_prefill_events = []
+            list_events = []
             for command in self._drain_inbox():
                 if isinstance(command, FlushCommand):
                     try:
                         self._outbox.put(FlushEvent(num_removed=engine.clear_prefix_cache(), detail=""))
                     except RuntimeError as error:
                         self._outbox.put(FlushEvent(num_removed=-1, detail=str(error)))
+                elif isinstance(command, LogprobsCommand):
+                    if command.is_wanted:
+                        set_logprobs.add(command.request_id)
+                    else:
+                        set_logprobs.discard(command.request_id)
                 elif isinstance(command, AddCommand):
                     map_extra = {}
                     if is_prompt and command.decode_rank is not None:
@@ -277,36 +337,46 @@ class EngineRank:
                         map_extra["prefix_cache"] = False
                     if not command.use_decode_writeback:
                         map_extra["decode_writeback"] = False
-                    seq = engine.add_request(
-                        user_id="0",
-                        request_id=command.request_id,
-                        sampling_params=SamplingParams(**command.map_sampling),
-                        prompt_token_ids=np.asarray(command.list_token_ids, dtype=np.int32),
-                        multi_modal_data=dict(
-                            image_bytes=list(command.list_image_bytes),
-                            image_sizes=[tuple(size) for size in command.list_image_sizes],
+                    try:
+                        seq = engine.add_request(
+                            user_id="0",
+                            request_id=command.request_id,
+                            sampling_params=SamplingParams(**command.map_sampling),
+                            prompt_token_ids=np.asarray(command.list_token_ids, dtype=np.int32),
+                            multi_modal_data=self._multi_modal_data(command, has_multimodal),
+                            extra=map_extra or None,
                         )
-                        if has_multimodal
-                        else None,
-                        extra=map_extra or None,
-                    )
+                    except ValueError as error:
+                        list_events.append(self._end_event(command.request_id, self.FINISH_ADD_REFUSED, str(error)))
+                        continue
+                    if seq is None:
+                        detail = "the engine dropped the request: a prompt token id is out of range"
+                        list_events.append(self._end_event(command.request_id, self.FINISH_ADD_REFUSED, detail))
+                        continue
                     set_live.add(command.request_id)
+                    if command.is_logprobs:
+                        set_logprobs.add(command.request_id)
                     list_prefill_events.append(
                         PrefillEvent(
                             request_id=command.request_id,
-                            cached_tokens=0 if seq is None else seq.cached_hit_tokens,
+                            cached_tokens=seq.cached_hit_tokens,
                         )
                     )
-                elif is_completion:
-                    engine.abort_request(command.request_id)
+                elif is_completion or command.request_id in set_live:
+                    # a completion rank aborts requests it has not admitted yet too: their KV may be on its way
                     set_live.discard(command.request_id)
-                elif command.request_id in set_live:
+                    set_logprobs.discard(command.request_id)
                     engine.abort_request(command.request_id)
-                    set_live.discard(command.request_id)
             if list_prefill_events:
                 self._outbox.put(list_prefill_events)
-            list_events = []
             list_pointers = engine.step()
+            for request_id in list_engine_aborted:
+                if request_id in set_live:
+                    set_live.discard(request_id)
+                    set_logprobs.discard(request_id)
+                    detail = "the engine aborted the request, as it does on an image it cannot decode"
+                    list_events.append(self._end_event(request_id, self.FINISH_ENGINE_ABORTED, detail))
+            list_engine_aborted.clear()
             if is_completion:
                 for admitted in engine.take_admitted():
                     set_live.add(admitted.request_id)
@@ -317,30 +387,108 @@ class EngineRank:
                             is_finished=False,
                             finish_reason="",
                             prompt_len=admitted.prompt_len,
+                            is_admitted=True,
                         )
                         for token_id in admitted.output_token_ids
                     )
+            set_handed_off = set()
             for pointer in list_pointers:
                 request_id = RequestOutput.get_request_id(pointer)
                 if request_id not in set_live:
                     continue
                 is_finished = RequestOutput.get_finished(pointer)
+                is_logprobs = request_id in set_logprobs
                 if is_prompt and not is_finished:
-                    set_live.discard(request_id)
+                    # handed off: its completion rank reports the token on admission, without its log probabilities
+                    set_handed_off.add(request_id)
+                    if is_logprobs:
+                        list_events.append(self._token_event(RequestOutput, pointer, request_id, False, True, is_handed_off=True))
                     continue
-                list_events.append(
-                    TokenEvent(
-                        request_id=request_id,
-                        token_id=RequestOutput.get_token_id(pointer),
-                        is_finished=is_finished,
-                        finish_reason=RequestOutput.get_finish_reason(pointer) if is_finished else "",
-                        prompt_len=RequestOutput.get_prompt_len(pointer),
-                    )
-                )
+                list_events.append(self._token_event(RequestOutput, pointer, request_id, is_finished, is_logprobs))
                 if is_finished:
                     set_live.discard(request_id)
+                    set_logprobs.discard(request_id)
+            set_live.difference_update(set_handed_off)
+            set_logprobs.difference_update(set_handed_off)
             if list_events:
                 self._outbox.put(list_events)
+
+    @staticmethod
+    def _multi_modal_data(
+        command: AddCommand,
+        has_multimodal: bool,
+    ) -> dict | None:
+        """The engine's multi_modal_data: the encoded images and their (width, height), in prompt order.
+
+        The engine expands the prompt's n-th image placeholder by the n-th size and decodes the n-th bytes;
+        a text request gets empty lists, as every request on an engine with a multimodal processor does.
+
+        Raises:
+            ValueError: the request carries images and the engine has no multimodal processor, or hands
+                requests off to a completion engine, which drops a prompt with image token ids and fails
+        """
+        if command.list_image_bytes and command.decode_rank is not None:
+            raise ValueError("images are not served under P/D: the completion engine drops image token ids")
+        if not has_multimodal:
+            if command.list_image_bytes:
+                raise ValueError("this rank's engine has no multimodal processor")
+            return None
+        return dict(
+            image_bytes=list(command.list_image_bytes),
+            image_sizes=[(int(width), int(height)) for width, height in command.list_image_sizes],
+        )
+
+    @staticmethod
+    def _token_event(
+        request_output,
+        pointer: int,
+        request_id: str,
+        is_finished: bool,
+        is_logprobs: bool,
+        is_handed_off: bool = False,
+    ) -> TokenEvent:
+        """One engine output as a token event, with its log probabilities when the request asked for them.
+
+        Args:
+            request_output: DeepInfer's RequestOutput, whose static getters read a pointer
+            pointer: the output
+            request_id: the output's request
+            is_finished: whether the request ended with it
+            is_logprobs: whether to read the token's log probability and top alternatives
+            is_handed_off: whether it is a prompt rank's handed-off token, reported for its log probabilities only
+        """
+        logprob = None
+        list_top_logprobs = None
+        if is_logprobs:
+            logprob = request_output.get_token_logprobs(pointer)
+            # the engine returns exactly the request's top_logprobs alternatives, most likely first
+            list_top_logprobs = list(zip(request_output.get_top_token_ids(pointer), request_output.get_top_logprobs(pointer)))
+        return TokenEvent(
+            request_id=request_id,
+            token_id=request_output.get_token_id(pointer),
+            is_finished=is_finished,
+            finish_reason=request_output.get_finish_reason(pointer) if is_finished else "",
+            prompt_len=request_output.get_prompt_len(pointer),
+            logprob=logprob,
+            list_top_logprobs=list_top_logprobs,
+            is_handed_off=is_handed_off,
+        )
+
+    @staticmethod
+    def _end_event(
+        request_id: str,
+        finish_reason: str,
+        detail: str,
+    ) -> TokenEvent:
+        """The end of a request the engine gives no output for."""
+        return TokenEvent(
+            request_id=request_id,
+            token_id=None,
+            is_finished=True,
+            finish_reason=finish_reason,
+            prompt_len=0,
+            detail=detail,
+        )
 
     def _drain_inbox(self) -> list:
         """Take the commands waiting for this rank without blocking the step loop."""

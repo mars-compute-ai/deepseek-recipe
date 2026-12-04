@@ -759,8 +759,9 @@ class Service:
         The DeepInfer backend hands over every token of an engine step in one chunk (one wake-up of the event loop per
         step). A stream still sends one SSE event per token, as before that batching: a client that times the gaps
         between events (TPOT) must see the tokens of one step as separate events, not one event per step. They leave
-        in one write all the same (`_protocol_body` joins the frames of one chunk). The split drops log probabilities;
-        no backend makes a chunk with them, since requests for them are refused at prepare.
+        in one write all the same (`_protocol_body` joins the frames of one chunk). The split would drop log
+        probabilities, which a chunk does not give back: the DeepInfer backend sends a request that asks for them one
+        token a chunk, which passes whole.
         """
         list_token_ids = chunk.token_ids if chunk.kind == "tokens" else None
         if not is_stream or list_token_ids is None or len(list_token_ids) <= 1:

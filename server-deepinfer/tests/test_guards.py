@@ -379,11 +379,15 @@ def test_backend_capabilities() -> None:
     )
     backend = DeepInferBackend(config, eos_token_id=1, list_thinking_end_ids=[2])
     assert backend.serves_images() is False
-    assert backend.serves_logprobs() is False
+    # until the ranks report their top-logprob capacity, a starting engine answers 503 as it does to text
+    assert backend.serves_logprobs() is True
     assert mock_backend().serves_images() is True
     assert mock_backend().serves_logprobs() is False
     serving = DeepInferBackend(config, eos_token_id=1, list_thinking_end_ids=[2], is_serving_images=True)
     assert serving.serves_images() is True, "--serve-images sends images to the prompt ranks"
+    # under P/D a completion engine drops a handed-off prompt with image token ids and its rank fails
+    serving_pd = DeepInferBackend(config, eos_token_id=1, list_thinking_end_ids=[2], is_serving_images=True, is_pd=True)
+    assert serving_pd.serves_images() is False
 
 
 # 3. logprobs and top_logprobs are refused, naming the parameter, while the backend returns none
