@@ -86,7 +86,8 @@ class ForcedToolChoice:
         list_tools, is_parallel = result
         if not list_tools:
             return None
-        return cls(json.dumps(map_body, ensure_ascii=False).encode(), list_tools, is_parallel)
+        # ASCII escapes: a lone surrogate the body could hold stays an escape, as it came
+        return cls(json.dumps(map_body).encode(), list_tools, is_parallel)
 
     @classmethod
     def _rewrite_chat(cls, map_body: dict, tool_choice) -> tuple[list[ForcedTool], bool] | None:
@@ -195,7 +196,15 @@ class ForcedToolChoice:
         "json ::= object | array | string | number | \"true\" | \"false\" | \"null\"",
         'object ::= "{" ws (string ws ":" ws json ws ("," ws string ws ":" ws json ws)*)? "}"',
         'array ::= "[" ws (json ws ("," ws json ws)*)? "]"',
-        'string ::= "\\"" ([^"\\\\\\x00-\\x1f] | "\\\\" (["\\\\/bfnrt] | "u" hex hex hex hex))* "\\""',
+        # a JSON string, which like a text value may not hold the closing tag: after "<", then "</", "｜" may not follow
+        'string ::= "\\"" string_char "\\""',
+        'string_char ::= "" | string_plain string_char | "<" string_after_lt',
+        'string_after_lt ::= "" | "<" string_after_lt | "/" string_after_slash | string_plain_no_slash string_char',
+        'string_after_slash ::= "" | "<" string_after_lt | string_plain_no_bar string_char',
+        'string_plain ::= [^"\\\\\\x00-\\x1f<] | escape',
+        'string_plain_no_slash ::= [^"\\\\\\x00-\\x1f</] | escape',
+        'string_plain_no_bar ::= [^"\\\\\\x00-\\x1f<｜] | escape',
+        'escape ::= "\\\\" (["\\\\/bfnrt] | "u" hex hex hex hex)',
         "hex ::= [0-9a-fA-F]",
         'int ::= "0" | [1-9] [0-9]*',
         'number ::= "-"? int ("." [0-9]+)? ([eE] [+-]? [0-9]+)?',
@@ -234,9 +243,18 @@ class ForcedToolChoice:
                     )
                     list_items.append(f"({item})" if parameter.is_required else f"({item})?")
                 # with no parameter written, the encoding renders an empty line
-                parameters = " ".join(list_items) if any(p.is_required for p in tool.list_parameters) else (
-                    f'("\\n" | {" ".join(list_items)})' if list_items else '"\\n"'
-                )
+                if any(p.is_required for p in tool.list_parameters):
+                    parameters = " ".join(list_items)
+                elif list_items:
+                    # at least one parameter, or none written as the encoding renders it: an empty line
+                    list_alternatives = [
+                        " ".join([list_items[index].removesuffix("?"), *list_items[index + 1 :]])
+                        for index in range(len(list_items))
+                    ]
+                    parameters = '("\\n" | ' + " | ".join(f"({item})" for item in list_alternatives) + ")"
+                else:
+                    parameters = '"\\n"'
+
             list_rules.append(f"invoke_{index} ::= {opening} {parameters} {closing}")
         return "\n".join(list_rules) + "\n"
 

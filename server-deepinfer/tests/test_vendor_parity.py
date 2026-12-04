@@ -390,6 +390,8 @@ GRAMMAR_TOOLS = [
     {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
     {"type": "function", "function": {"name": "closed", "parameters": {
         "type": "object", "properties": {}, "additionalProperties": False}}},
+    {"type": "function", "function": {"name": "optional", "parameters": {
+        "type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "object"}}}}},
 ]
 
 
@@ -414,6 +416,9 @@ def call_block(name: str, *list_parameters: str) -> str:
         (call_block("ping"), True),
         (call_block("ping", parameter("q", True, "hi"), parameter("k", False, "[1]")), True),
         (call_block("closed"), True),
+        (call_block("optional"), True),
+        (call_block("optional", parameter("b", False, '{"html": "<p>x</p> a</ b<</c"}')), True),
+        (call_block("optional", parameter("a", True, "x"), parameter("b", False, "{}")), True),
         (ANSWER, False),
         (call_block("search", parameter("q", True, "x")), False),
         (call_block("get_time", parameter("city", True, "x"), parameter("n", False, "Paris")), False),
@@ -425,11 +430,15 @@ def call_block(name: str, *list_parameters: str) -> str:
         (call_block("closed", parameter("q", True, "hi")), False),
         (call_block("get_time", parameter("city", True, f"a</{DSML} parameter>b")), False),
         (call_block("get_time", parameter("city", True, "x")).removesuffix(f"\n</{DSML} calls>"), False),
+        (call_block("optional").replace(f'">\n\n</{DSML} invoke>', f'">\n</{DSML} invoke>'), False),
+        (call_block("optional", parameter("b", False, f'{{"k": "a</{DSML} parameter>"}}')), False),
+        (call_block("optional", parameter("b", False, f'{{"k": "a<</{DSML}"}}')), False),
     ],
     ids=["call", "html_value", "value_ends_in_lt", "typed_values", "untyped_as_text", "no_parameters",
-         "any_parameters", "closed_schema_empty", "text", "tool_not_allowed", "integer_not_json", "integer_as_text",
+         "any_parameters", "closed_schema_empty", "optional_none", "json_string_with_html", "optional_both", "text", "tool_not_allowed", "integer_not_json", "integer_as_text",
          "required_missing", "repeated", "out_of_schema_order", "boolean_not_json", "closed_schema_parameter",
-         "value_holds_the_closing_tag", "block_not_closed"],
+         "value_holds_the_closing_tag", "block_not_closed", "optional_empty_without_line",
+         "json_string_holds_the_closing_tag", "json_string_holds_lt_then_the_closing_tag"],
 )
 def test_tool_grammar_admits_only_well_formed_calls(text: str, is_accepted: bool) -> None:
     """Compiled by xgrammar over the model's vocabulary, as the engine compiles it, and fed the real token ids: the
@@ -512,3 +521,11 @@ def test_the_parser_on_a_call_the_grammar_refuses(protocol, is_stream, block, ar
     else:
         assert map_body["stop_reason"] == "tool_use"
         assert next(item for item in map_body["content"] if item["type"] == "tool_use")["input"] == map_input
+
+
+def test_forced_rewrite_keeps_a_lone_surrogate_escaped() -> None:
+    """The rewritten body is ASCII-escaped, so a lone surrogate escape stays one instead of failing to encode."""
+    tools = [{"type": "function", "function": {"name": "get_time", "description": "\ud800"}}]
+    body = json.dumps({"model": MODEL, "messages": [], "tools": tools, "tool_choice": "required"}).encode()
+    forced = ForcedToolChoice.from_body("chat_completions", body)
+    assert b"\\ud800" in forced.body
