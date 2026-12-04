@@ -210,6 +210,24 @@ def test_too_many_candidates_keep_the_400(backend) -> None:
     assert response.status_code == 400, response.text
 
 
+def test_an_unknown_chat_role_lists_developer(backend) -> None:
+    """An unknown Chat role is refused with DeepSeek's list of roles, which names `developer` after `system`; the
+    recipe's own list lacks it because the service reads developer before the recipe does. Messages roles are its
+    own and unchanged."""
+    body = json.dumps({"model": MODEL, "messages": [{"role": "foo", "content": "x"}]}).encode()
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == (
+        "Failed to deserialize the JSON body into the target type: messages[0].role: unknown variant `foo`, expected "
+        "one of `system`, `developer`, `user`, `assistant`, `tool`, `latest_reminder` at line 1 column "
+        f"{body.index(b'\"foo\"') + len(b'\"foo\"')}"
+    )
+    body = json.dumps({"model": MODEL, "max_tokens": 8, "messages": [{"role": "foo", "content": "x"}]}).encode()
+    response = post_raw(backend, "messages", body)
+    assert response.status_code == 422, response.text
+    assert "expected one of `user`, `assistant`, `system` at" in response.json()["error"]["message"]
+
+
 def test_the_position_is_that_of_the_body_sent(backend) -> None:
     """A Chat body with a developer message is rewritten for the recipe, but the 422 counts in the client's bytes."""
     body = (b'{"model": "' + MODEL.encode() + b'", "messages": [{"role":"developer","content":"x"},'
