@@ -22,6 +22,13 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the
   vendor's case, not 166). This reverts #19. (#21)
 
+### Fixed
+
+- **Images are served under P/D again**, when every completion rank's engine reports that it takes image token ids
+  (DeepInfer 59c22ea). #17 had refused every image request under P/D with a 400. A handoff the completion engine
+  still rejects ends that request alone with an error, with a DeepInfer that reports rejections (`take_rejected`),
+  instead of failing the rank. (#25)
+
 ### Added
 
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
@@ -29,7 +36,6 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   not support this tool_choice". The prompt is the thinking-mode prompt with `tool_choice` auto, holding only the
   named tool when one is named. After `</think>` a grammar admits only a tool-call block, whose parameters follow the
   tool's schema (order, types, required). A Messages `output_config.format` beside a forced call is dropped. (#22)
-
 - **Messages `usage.output_tokens_details.thinking_tokens`** in thinking mode: in a whole body, and in the final
   `message_delta` of a stream (not in `message_start`). As on DeepSeek's API, it is present whenever thinking is on
   and absent when thinking is off. An empty thinking block reports 0; the vendor has not been seen with a count of 0,
