@@ -781,7 +781,12 @@ class DeepInferBackend(InferenceBackend):
         if request.sampling_adjustments:
             map_sampling.update(request.sampling_adjustments)
         constraint = request.resolve_output_constraint()
-        if constraint is not None and constraint.kind in self.MAP_SCHEMA_TYPES:
+        if request.tool_call_grammar is not None:
+            map_so_args = {"schema_type": "ebnf", "schema": request.tool_call_grammar}
+            if request.starts_in_reasoning:
+                map_so_args["trigger_token_ids"] = self._list_thinking_end_ids
+            map_sampling["so_args"] = map_so_args
+        elif constraint is not None and constraint.kind in self.MAP_SCHEMA_TYPES:
             map_so_args = {
                 "schema_type": self.MAP_SCHEMA_TYPES[constraint.kind],
                 "schema": constraint.schema or self.SCHEMA_ANY_JSON,
