@@ -12,6 +12,7 @@ from anyio import CancelScope
 from deepseek_recipe import CalcResizeError
 from deepseek_recipe import ChatCompletionRequest
 from deepseek_recipe import ChatCompletionResponse
+from deepseek_recipe import Conversation
 from deepseek_recipe import ConversionError
 from deepseek_recipe import ConversionOptions
 from deepseek_recipe import DeepseekV41Encoding
@@ -295,8 +296,6 @@ class Service:
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
     LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
-    LOGIT_BIAS_NOT_SERVED_MESSAGE = "logit_bias is not supported by this deployment, which applies no token biases."
-    LOGIT_BIAS_MAX_ENTRIES = 300
     PENALTY_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which applies no repetition penalties."
     # the Anthropic Messages API takes temperature in [0, 1]; the recipe's shared check is the OpenAI range [0, 2]
     MESSAGES_TEMPERATURE_MESSAGE = "Invalid temperature value, the valid range of temperature is [0, 1]"
@@ -550,7 +549,9 @@ class Service:
                 # serde stops at the duplicate, having read the first copy of each key above it: a fault the recipe
                 # finds in a later copy is never reached, so it reads the first copies, as the walk placed them
                 body = json.dumps(json.loads(body_sent, object_pairs_hook=BodyErrors.first_values)).encode()
-        body = self._recipe_body(protocol, body)
+        # drawn for each request, so no input a client sends can pass for it
+        empty_marker = f"{self.EMPTY_INPUT_MARKER}-{uuid.uuid4().hex}"
+        body = self._recipe_body(protocol, body, empty_marker)
         list_reminder_messages = self._reminder_messages(protocol, body)
         map_reminder_contents: dict[str, str] = {}
         if protocol.is_anthropic and list_reminder_messages is not None:
@@ -615,6 +616,8 @@ class Service:
         prompt_conversation = converted.conversation
         if map_reminder_contents:
             prompt_conversation = LatestReminders.restore(prompt_conversation, map_reminder_contents)
+        if protocol.name == "responses":
+            prompt_conversation = self._prompt_without_marker(prompt_conversation, empty_marker)
         rendered = self._encoding.render_conversation(prompt_conversation)
         if rendered.image_sources and not self._backend.serves_images():
             if not self._backend.is_ready():
@@ -800,23 +803,29 @@ class Service:
             raise ServiceError(error.message, self.STATUS_UNPROCESSABLE, "invalid_request_error", code="invalid_request_error")
         raise ServiceError(error.message, self.STATUS_BAD_REQUEST, "invalid_request_error", code="invalid_request_error")
 
-    def _recipe_body(self, protocol: Protocol, body: bytes) -> bytes:
+    def _recipe_body(self, protocol: Protocol, body: bytes, empty_marker: str = "") -> bytes:
         """The body as the recipe reads it: on Chat, with developer messages made system messages; on Responses,
-        without the typed message items of a role DeepSeek's API does not know, which it drops."""
+        without the typed message items of a role DeepSeek's API does not know, which it drops. `empty_marker` is the
+        text of the placeholder an input left empty gets (`_without_unknown_role_items`)."""
         if protocol.name == "chat_completions":
             return self._developer_as_system(body)
         if protocol.name == "responses":
-            return self._without_unknown_role_items(body)
+            return self._without_unknown_role_items(body, empty_marker or self.EMPTY_INPUT_MARKER)
         return body
 
     SET_RESPONSES_ROLES = {"user", "assistant", "system", "developer"}
+    EMPTY_INPUT_MARKER = "\x00deepinfer-empty-input"
 
     @classmethod
-    def _without_unknown_role_items(cls, body: bytes) -> bytes:
+    def _without_unknown_role_items(cls, body: bytes, empty_marker: str) -> bytes:
         """The Responses body without its `"type": "message"` items of an unknown role.
 
         DeepSeek's API drops such an item without an error (third probe: `latest_reminder` or `narrator`, typed, gives
-        the token count of the request without it), while an untyped item of an unknown role is a 422.
+        the token count of the request without it; fourth probe: a role of 1 too), while an untyped item of an unknown
+        role is a 422. It checks that the input is not empty before it drops, so an input of dropped items only is
+        served as an empty prompt (fourth probe, 2a and 2d: 3 input tokens; 2b, with instructions: 7). The recipe
+        refuses an empty input, so such a body keeps only its instructions when it has some, and otherwise an input
+        of `empty_marker`, the one user message `_prompt_without_marker` takes out again before rendering.
         """
         if b'"message"' not in body:
             return body
@@ -829,13 +838,40 @@ class Service:
             return body
         list_kept = [
             item for item in list_input
-            if not (isinstance(item, dict) and item.get("type") == "message" and isinstance(item.get("role"), str)
-                    and item["role"] not in cls.SET_RESPONSES_ROLES)
+            if not (isinstance(item, dict) and item.get("type") == "message"
+                    and not (isinstance(item.get("role"), str) and item["role"] in cls.SET_RESPONSES_ROLES))
         ]
         if len(list_kept) == len(list_input):
             return body
-        map_body["input"] = list_kept
+        if list_kept or not list_input:
+            map_body["input"] = list_kept
+        elif isinstance(map_body.get("instructions"), str) and map_body["instructions"]:
+            del map_body["input"]
+        else:
+            map_body["input"] = empty_marker
         return json.dumps(map_body).encode()
+
+    @staticmethod
+    def _prompt_without_marker(conversation: Conversation, empty_marker: str) -> Conversation:
+        """The conversation without the user message that stands for an input left empty, as `restore` rebuilds one."""
+        list_messages = [m for m in conversation.messages if not (m.role == "user" and m.content == empty_marker)]
+        if len(list_messages) == len(conversation.messages):
+            return conversation
+        map_format = {}
+        if conversation.response_schema is not None:
+            map_format["response_schema"] = conversation.response_schema
+        elif conversation.response_regex is not None:
+            map_format["response_regex"] = conversation.response_regex
+        elif conversation.response_format == "json_object":
+            map_format["response_format"] = "json_object"
+        return Conversation(
+            list_messages,
+            thinking_mode=conversation.thinking_mode,
+            tools=conversation.tools,
+            tool_choice=conversation.tool_choice,
+            reasoning_effort=conversation.reasoning_effort,
+            **map_format,
+        )
 
     def _body_error(self, protocol: Protocol, message: str, body: bytes, body_sent: bytes) -> ServiceError:
         """The rejection of a body the recipe could not read into its request type.
@@ -908,16 +944,17 @@ class Service:
     def _fields_checked_here(self, protocol: Protocol, body: bytes) -> dict:
         """Check the request fields the recipe's conversion lets through, and return the body when one is present.
 
-        - Chat `logit_bias`, `presence_penalty`, `frequency_penalty`: the recipe range-checks the penalties and drops
-          all three. A backend that applies them gets them (`_sampling_adjustments`); otherwise a non-empty
-          `logit_bias` and a non-zero penalty are refused rather than ignored, as log probabilities are.
+        - Chat `presence_penalty`, `frequency_penalty`: the recipe range-checks them and drops them. A backend that
+          applies them gets them (`_sampling_adjustments`); otherwise a non-zero penalty is refused rather than
+          ignored, as log probabilities are. `logit_bias` is not checked here: DeepSeek's API takes it in any shape
+          and with any value and applies none of it (logit_bias probe of 12-04), so it is accepted and never sent.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
         - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it. The
           schema deliberately stays out of the prompt: DeepSeek's API does not count it as input (32 tokens, not 166).
         The body is parsed only when it names one of these fields, so most requests pay nothing.
         """
         if protocol.name == "chat_completions":
-            list_markers = [b'"logit_bias"', b'"presence_penalty"', b'"frequency_penalty"']
+            list_markers = [b'"presence_penalty"', b'"frequency_penalty"']
         elif protocol.name == "messages":
             list_markers = [b'"temperature"', b'"output_config"']
         else:
@@ -927,15 +964,6 @@ class Service:
         map_body = json.loads(body)
         if not isinstance(map_body, dict):
             return {}
-        if protocol.name == "chat_completions" and isinstance(map_body.get("logit_bias"), list):
-            # DeepSeek's API reads and ignores a logit_bias given as an array (12-04 type-error scan): so does this
-            del map_body["logit_bias"]
-        if protocol.name == "chat_completions" and map_body.get("logit_bias"):
-            if not self._backend.serves_sampling_adjustments():
-                raise ServiceError(
-                    self.LOGIT_BIAS_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error", param="logit_bias"
-                )
-            self._check_logit_bias(map_body["logit_bias"])
         if protocol.name == "chat_completions" and not self._backend.serves_sampling_adjustments():
             for name in ("presence_penalty", "frequency_penalty"):
                 value = map_body.get(name)
@@ -953,34 +981,13 @@ class Service:
                 raise ServiceError(self.MESSAGES_TEMPERATURE_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
         return map_body
 
-    def _check_logit_bias(self, logit_bias) -> None:
-        """Refuse what DeepInfer's SamplingParams would refuse, with a 400 naming `logit_bias`, before the request is
-        queued: under P/D an engine-side refusal reaches the client as a rejected stream, not as a 400."""
-
-        def refuse(message: str) -> None:
-            raise ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error", param="logit_bias")
-
-        if not isinstance(logit_bias, dict):
-            refuse("Invalid logit_bias value, it must map token ids to biases")
-        if len(logit_bias) > self.LOGIT_BIAS_MAX_ENTRIES:
-            refuse(f"Invalid logit_bias value, it holds at most {self.LOGIT_BIAS_MAX_ENTRIES} token ids")
-        vocab_size = self._backend.vocab_size()
-        for key, bias in logit_bias.items():
-            if not (isinstance(key, str) and key.isascii() and key.isdecimal()):
-                refuse(f"Invalid logit_bias key {key!r}, a token id must be a non-negative integer")
-            if vocab_size is not None and int(key) >= vocab_size:
-                refuse(f"Invalid logit_bias key {key!r}, token ids are below {vocab_size}")
-            if isinstance(bias, bool) or not isinstance(bias, (int, float)) or not -100 <= bias <= 100:
-                refuse(f"Invalid logit_bias value for token {key}, the valid range of a bias is [-100, 100]")
-
     def _sampling_adjustments(self, protocol: Protocol, map_body: dict) -> dict | None:
-        """Chat's `logit_bias` and penalties for the backend, when it applies them: only those set to something
-        other than nothing or zero, so a request without them reaches the engine exactly as before."""
+        """Chat's penalties for the backend, when it applies them: only those set to something other than zero, so a
+        request without them reaches the engine exactly as before. `logit_bias` is never among them: DeepSeek's API
+        ignores it, and applying it would make the output differ from the vendor's."""
         if protocol.name != "chat_completions" or not map_body or not self._backend.serves_sampling_adjustments():
             return None
         map_adjustments = {}
-        if map_body.get("logit_bias"):
-            map_adjustments["logit_bias"] = {int(key): float(bias) for key, bias in map_body["logit_bias"].items()}
         for name in ("presence_penalty", "frequency_penalty"):
             value = map_body.get(name)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0:

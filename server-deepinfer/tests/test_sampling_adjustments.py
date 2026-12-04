@@ -1,6 +1,6 @@
-"""Chat logit_bias, presence_penalty and frequency_penalty: refused for a backend without them (#12; non-zero
-penalties too since Raven's decision),
-validated and handed over for one that applies them (DeepInfer's DEEPINFER_SAMPLING_PENALTIES)."""
+"""Chat presence_penalty and frequency_penalty: non-zero ones refused for a backend without them (Raven's decision),
+handed over to one that applies them (DeepInfer's DEEPINFER_SAMPLING_PENALTIES). logit_bias is accepted in any shape
+and never handed over, as DeepSeek's API ignores it (logit_bias probe of 12-04; Raven's decision)."""
 
 import json
 import logging
@@ -40,12 +40,34 @@ def chat(backend, **map_extra):
 # ---- a backend without them: #12's behaviour
 
 
-def test_without_support_logit_bias_is_refused() -> None:
-    spy = SpyBackend(is_serving=False)
-    response = chat(spy, logit_bias={"1383": -100})
-    assert response.status_code == 400
-    assert response.json()["error"]["param"] == "logit_bias"
-    assert not spy.list_requests
+@pytest.mark.parametrize("is_serving", [False, True], ids=["without_support", "with_support"])
+@pytest.mark.parametrize(
+    "logit_bias",
+    [
+        {"1383": -100},
+        {"5": 101},
+        {"5": -101},
+        {"abc": 1},
+        {"999999999": 1},
+        {"5": 1.5},
+        {"5": "high"},
+        {"5": True},
+        {str(i): 1 for i in range(301)},
+        {},
+        None,
+        [5, 1],
+        "x",
+    ],
+    ids=["minus_100", "above_100", "below_minus_100", "text_key", "beyond_vocab", "fraction", "string_value",
+         "bool_value", "301_entries", "empty", "null", "array", "string"],
+)
+def test_logit_bias_is_accepted_and_never_applied(is_serving: bool, logit_bias) -> None:
+    """DeepSeek's API serves logit_bias of any shape and value and applies none of it (probe V1-V8, the type-error
+    scan's array, vendor_dup D06): 200, and no bias reaches the engine, whether or not it could apply one."""
+    spy = SpyBackend(is_serving=is_serving)
+    response = chat(spy, logit_bias=logit_bias)
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].sampling_adjustments is None
 
 
 @pytest.mark.parametrize("name, value", [("presence_penalty", 1.5), ("frequency_penalty", -0.5), ("presence_penalty", 2)])
@@ -78,15 +100,11 @@ def test_without_support_out_of_range_penalty_is_the_recipe_400() -> None:
 # ---- a backend with them
 
 
-def test_logit_bias_and_penalties_are_handed_over() -> None:
+def test_penalties_are_handed_over_without_logit_bias() -> None:
     spy = SpyBackend(is_serving=True)
     response = chat(spy, logit_bias={"1383": -100, "7": 2.5}, presence_penalty=0.5, frequency_penalty=-1)
     assert response.status_code == 200, response.text
-    assert spy.list_requests[-1].sampling_adjustments == {
-        "logit_bias": {1383: -100.0, 7: 2.5},
-        "presence_penalty": 0.5,
-        "frequency_penalty": -1.0,
-    }
+    assert spy.list_requests[-1].sampling_adjustments == {"presence_penalty": 0.5, "frequency_penalty": -1.0}
 
 
 @pytest.mark.parametrize(
@@ -105,46 +123,6 @@ def test_one_penalty_alone() -> None:
     spy = SpyBackend(is_serving=True)
     assert chat(spy, frequency_penalty=2).status_code == 200
     assert spy.list_requests[-1].sampling_adjustments == {"frequency_penalty": 2.0}
-
-
-@pytest.mark.parametrize(
-    "logit_bias",
-    [
-        {"abc": 1},
-        {"-1": 1},
-        {"1.5": 1},
-        {"١٢": 1},
-        {str(VOCAB_SIZE): 1},
-        {"5": 101},
-        {"5": -100.5},
-        {"5": "high"},
-        {"5": True},
-        {str(i): 1 for i in range(301)},
-    ],
-    ids=["text_key", "negative_key", "fraction_key", "non_ascii_digits", "beyond_vocab", "above_100", "below_minus_100",
-         "string_value", "bool_value", "301_entries"],
-)
-def test_logit_bias_refused_as_deepinfer_would(logit_bias) -> None:
-    spy = SpyBackend(is_serving=True)
-    response = chat(spy, logit_bias=logit_bias)
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["param"] == "logit_bias"
-    assert not spy.list_requests
-
-
-def test_a_logit_bias_array_is_ignored_as_deepseek_does() -> None:
-    """DeepSeek's API reads a logit_bias array and ignores it (12-04 type-error scan): 200, no bias reaches the engine."""
-    spy = SpyBackend(is_serving=True)
-    response = chat(spy, logit_bias=[5, 1])
-    assert response.status_code == 200, response.text
-    assert spy.list_requests[-1].sampling_adjustments is None
-
-
-@pytest.mark.parametrize("logit_bias", [{str(VOCAB_SIZE - 1): 100, "0": -100}, {str(i): 0.5 for i in range(300)}],
-                         ids=["bounds", "300_entries"])
-def test_logit_bias_at_the_limits_is_served(logit_bias) -> None:
-    spy = SpyBackend(is_serving=True)
-    assert chat(spy, logit_bias=logit_bias).status_code == 200
 
 
 @pytest.mark.parametrize("name", ["presence_penalty", "frequency_penalty"])
@@ -246,7 +224,7 @@ def test_sampling_arguments_carry_the_adjustments() -> None:
                                         ("TEMPERATURE_DEFAULT", "TOP_P_DEFAULT", "MAP_SCHEMA_TYPES", "SCHEMA_ANY_JSON")},
                                      _list_thinking_end_ids=[2])
     map_sampling = DeepInferBackend._sampling_arguments(stand_in, spy.list_requests[-1])
-    assert map_sampling["logit_bias"] == {1383: -100.0}
+    assert "logit_bias" not in map_sampling
     assert map_sampling["presence_penalty"] == 0.5
     assert "frequency_penalty" not in map_sampling
 

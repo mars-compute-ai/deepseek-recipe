@@ -98,11 +98,7 @@ class BodyErrors:
         locator = BodyLocator(body_sent)
         try:
             if text.startswith("missing field "):
-                # serde reports a missing field at the end of the object that lacks it, with no path for the body itself
-                if not isinstance(root, dict):
-                    return None
-                _, end = locator.span([])
-                return self._data_error("", text, locator, end)
+                return self._missing_field(root, message, text, locator)
             if len(body) > self.MAX_SEARCH_BYTES:
                 return None
             list_path = self._locate(root, message)
@@ -254,6 +250,38 @@ class BodyErrors:
         holder[key] = [[[]]]
         return self._outcome(variant) != baseline
 
+    def _missing_field(self, root, message: str, text: str, locator: BodyLocator) -> BodyError | None:
+        """serde's missing field, at the end of the object that lacks it, with no path for the body itself.
+
+        The object is the first item of an array, in body order, that lacks the field and whose removal changes the
+        recipe's error; with none, it is the body. Inside a message the vendor names the message, at the end of its
+        reading (fourth probe: 4a, 4b, 4e).
+        """
+        if not isinstance(root, dict):
+            return None
+        key = text[len("missing field `") :].split("`", 1)[0]
+        for list_path in self._items_without(root, key, []):
+            variant = copy.deepcopy(root)
+            del self._value(variant, list_path[:-1])[list_path[-1]]
+            if self._num_parses >= self.MAX_PARSES:
+                break
+            self._num_parses += 1
+            if self._outcome(variant) == message:
+                continue
+            if self._is_message(list_path[:2]):
+                _, end = locator.span(list_path[:2])
+                if self._protocol_name == "chat_completions":
+                    return self._data_error(self._path_text(list_path[:2]), text, locator, locator.after_separator(end))
+                shown = list_path[:3] if list_path[2:3] == ["content"] else list_path[:2]
+                return self._data_error(self._path_text(shown), text, locator, end)
+            list_shown, index = self._shown([*list_path, "*"], root, locator) if self._is_inside_whole(list_path) else (
+                list_path,
+                locator.span(list_path)[1],
+            )
+            return self._data_error(self._path_text(list_shown), text, locator, index)
+        _, end = locator.span([])
+        return self._data_error("", text, locator, end)
+
     def _outcome(self, value) -> str:
         """The recipe's answer to a body: its error, or the empty string when it reads the body."""
         try:
@@ -261,6 +289,21 @@ class BodyErrors:
         except ValueError as error:
             return str(error)
         return ""
+
+
+    def _items_without(self, node, key: str, list_path: list):
+        """The paths of the array items, in body order, that are objects without `key`."""
+        if isinstance(node, dict):
+            for name, value in node.items():
+                yield from self._items_without(value, key, [*list_path, name])
+        elif isinstance(node, list):
+            for index, value in enumerate(node):
+                if isinstance(value, dict) and key not in value:
+                    yield [*list_path, index]
+                yield from self._items_without(value, key, [*list_path, index])
+
+    def _is_inside_whole(self, list_path: list) -> bool:
+        return any(self._is_whole(list_path[:length]) for length in range(1, len(list_path) + 1))
 
     def _error(self, list_path: list, text: str, root, locator: BodyLocator) -> BodyError:
         text = self._vendor_text(text)
@@ -277,7 +320,8 @@ class BodyErrors:
                 list_path = [*list_path, "*"]
         elif self._protocol_name == "responses" and list_path == ["input"] and isinstance(self._value(root, list_path), list):
             list_path = ["input", "*"]
-        if text.startswith("invalid type: ") and text.endswith(self.TEXT_TAG_NOT_STRING):
+        is_in_input = self._protocol_name == "responses" and list_path[:1] == ["input"]
+        if text.startswith("invalid type: ") and text.endswith(self.TEXT_TAG_NOT_STRING) and not is_in_input:
             _, end = locator.span(list_path)
             line, column = locator.line_column(end)
             return BodyError(

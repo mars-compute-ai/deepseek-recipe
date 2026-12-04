@@ -284,3 +284,26 @@ def test_a_reminder_error_without_a_place_beside_another_body_error_is_no_500(ba
     body = b'{"model": "' + MODEL.encode() + b'", "max_tokens": 8, ' + fields + b"}"
     response = make_client(backend).post(MAP_PATHS["messages"], content=body, headers={"content-type": "application/json"})
     assert 400 <= response.status_code < 500, response.text
+
+
+@pytest.mark.parametrize(
+    ("map_extra", "prompt_tokens"), [({}, 3), ({"instructions": "Be brief."}, 7)], ids=["empty_prompt", "instructions"]
+)
+def test_a_responses_input_of_dropped_items_only_is_served(backend, map_extra: dict, prompt_tokens: int) -> None:
+    """The vendor checks the input is not empty before it drops unknown-role items, so an input of those only is served:
+    an empty prompt of 3 tokens, or the instructions alone, 7 (fourth probe: 2a, 2d, 2b)."""
+    body = {"model": MODEL, "max_output_tokens": 20, "reasoning": {"effort": "none"},
+            "input": [{"type": "message", "role": "latest_reminder", "content": REMINDER}], **map_extra}
+    response = make_client(backend).post(MAP_PATHS["responses"], json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"]["input_tokens"] == prompt_tokens
+
+
+def test_an_input_that_looks_like_the_empty_marker_stays(backend) -> None:
+    """The empty input's marker is drawn for each request: a client's input of the marker's fixed part is its own."""
+    from deepinfer_server.service import Service  # noqa: PLC0415
+
+    body = {"model": MODEL, "max_output_tokens": 20, "reasoning": {"effort": "none"}, "input": Service.EMPTY_INPUT_MARKER}
+    response = make_client(backend).post(MAP_PATHS["responses"], json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"]["input_tokens"] > 3

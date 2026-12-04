@@ -216,13 +216,11 @@ def test_messages_format_reaches_deepinfer_sampling() -> None:
 
 
 @pytest.mark.parametrize("bias", [{"1383": -100}, {"1383": 500}], ids=["minus_100", "500"])
-def test_chat_logit_bias_is_refused_not_ignored(spy: SpyBackend, bias) -> None:
-    """compat 2.4-chat-logit-bias: DeepInfer applies no token biases, so the request is refused, naming the field."""
+def test_chat_logit_bias_is_accepted_and_ignored(spy: SpyBackend, bias) -> None:
+    """compat 2.4-chat-logit-bias: DeepSeek's API takes logit_bias and applies none of it, and so does this service."""
     response = post(spy, "chat_completions", {"messages": [{"role": "user", "content": "hi"}], "logit_bias": bias})
-    assert response.status_code == 400, response.text
-    error = response.json()["error"]
-    assert error["param"] == "logit_bias"
-    assert not spy.list_requests
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].sampling_adjustments is None
 
 
 @pytest.mark.parametrize("bias", [{}, None], ids=["empty", "null"])

@@ -1,5 +1,5 @@
 {
- "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines. EDGE- cases: 1b02675b's review of #26 (vendor_edge/), sent as Python's default json.dumps writes them (ASCII escapes). P3- cases: the third probe (12-04 ~03:20Z); a case with served_model is sent with the served model name, since it fails after the model is read.",
+ "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines. EDGE- cases: 1b02675b's review of #26 (vendor_edge/), sent as Python's default json.dumps writes them (ASCII escapes). P3- cases: the third probe (12-04 ~03:20Z); a case with served_model is sent with the served model name, since it fails after the model is read. P4- cases: the fourth probe (12-04 ~04:00Z), its 422s.",
  "cases": [
   {
    "case": "T-chat-assistant_tool_calls-dict",
@@ -2304,6 +2304,69 @@
    "status": 422,
    "message": "Failed to deserialize the JSON body into the target type: duplicate field `max_tokens` at line 1 column 106",
    "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"max_tokens\": 5}"
+  },
+  {
+   "case": "P4-1a-responses-role-int",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: invalid type: integer `1`, expected string or map at line 1 column 172",
+   "body": "{\"model\": \"deepseek-flash\", \"max_output_tokens\": 20, \"reasoning\": {\"effort\": \"none\"}, \"input\": [{\"role\": 1, \"content\": \"What is today's date? Answer with the date only.\"}]}"
+  },
+  {
+   "case": "P4-1c-responses-second-item-role-int",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: invalid type: integer `1`, expected string or map at line 1 column 206",
+   "body": "{\"model\": \"deepseek-flash\", \"max_output_tokens\": 20, \"reasoning\": {\"effort\": \"none\"}, \"input\": [{\"role\": \"user\", \"content\": \"What is today's date? Answer with the date only.\"}, {\"role\": 1, \"content\": \"x\"}]}"
+  },
+  {
+   "case": "P4-1d-responses-role-null",
+   "protocol": "responses",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: input: invalid type: null, expected string or map at line 1 column 175",
+   "body": "{\"model\": \"deepseek-flash\", \"max_output_tokens\": 20, \"reasoning\": {\"effort\": \"none\"}, \"input\": [{\"role\": null, \"content\": \"What is today's date? Answer with the date only.\"}]}"
+  },
+  {
+   "case": "P4-3g-messages-bad-model-reminder-content-int",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].content: invalid type: integer `5`, expected a string at line 1 column 132",
+   "body": "{\"model\": \"no-such-model\", \"max_tokens\": 20, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\", \"content\": 5}, {\"role\": \"user\", \"content\": \"What is today's date? Answer with the date only.\"}]}"
+  },
+  {
+   "case": "P4-4a-messages-reminder-no-content",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: missing field `content` at line 1 column 120",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 20, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\"}, {\"role\": \"user\", \"content\": \"What is today's date? Answer with the date only.\"}]}"
+  },
+  {
+   "case": "P4-4b-chat-reminder-no-content",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: missing field `content` at line 1 column 122",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 20, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\"}, {\"role\": \"user\", \"content\": \"What is today's date? Answer with the date only.\"}]}"
+  },
+  {
+   "case": "P4-4c-messages-reminder-content-null",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0].content: invalid type: null, expected a string at line 1 column 136",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 20, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\", \"content\": null}, {\"role\": \"user\", \"content\": \"What is today's date? Answer with the date only.\"}]}"
+  },
+  {
+   "case": "P4-4d-chat-reminder-content-null",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: invalid type: null, expected a string at line 1 column 139",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 20, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\", \"content\": null}, {\"role\": \"user\", \"content\": \"What is today's date? Answer with the date only.\"}]}"
+  },
+  {
+   "case": "P4-4e-messages-user-no-content",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: missing field `content` at line 1 column 109",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 20, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\"}]}"
   }
  ]
 }
