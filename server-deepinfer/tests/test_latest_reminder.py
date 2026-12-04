@@ -6,6 +6,7 @@ from deepinfer_server.body_location import BodyLocator
 from deepinfer_server.latest_reminder import LatestReminders
 from test_guards import MAP_PATHS
 from test_guards import MODEL
+from test_guards import TOKENIZER
 from test_guards import make_client
 from test_vendor_parity import ThinkingBackend
 
@@ -195,3 +196,26 @@ def test_the_order_of_the_checks(backend, content: str, detail: str) -> None:
     """The vendor's order, from its second probe: field count, date, platform, language, weekday."""
     response = post(backend, "chat_completions", [{"role": "latest_reminder", "content": content}, {"role": "user", "content": QUESTION}])
     assert error_of(response)["message"] == f"Invalid 'messages[0].content': {detail}{TAIL}"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [LatestReminders.MARKER + "7", LatestReminders.MARKER + "x", LatestReminders.MARKER + "0",
+     [{"type": "text", "text": LatestReminders.MARKER + "9"}]],
+    ids=["unknown_index", "not_a_number", "index_zero", "text_block"],
+)
+def test_a_user_message_that_looks_like_a_marker_stays_a_user_message(backend, content) -> None:
+    """A client cannot pass text for the marker that carries a Messages reminder through conversion: each request draws
+    its own, and only an exact one is turned back (1b02675b's review of #26: these gave 500s, or a second reminder)."""
+    list_messages = [
+        {"role": "latest_reminder", "content": REMINDER},
+        {"role": "user", "content": content},
+    ]
+    response = post(backend, "messages", list_messages)
+    assert response.status_code == 200, response.text
+    list_reminder_ids = TOKENIZER.encode("<｜latest_reminder｜>")
+    list_token_ids = backend.list_requests[-1].list_token_ids
+    num_reminders = sum(
+        list_token_ids[index : index + len(list_reminder_ids)] == list_reminder_ids for index in range(len(list_token_ids))
+    )
+    assert num_reminders == 1

@@ -60,6 +60,8 @@ class BodyErrors:
     # object that holds it
     MAP_WHOLE_FIELDS = {"chat_completions": {"stop", "tool_choice"}, "messages": {"system"}, "responses": set()}
     MAX_PARSES = 64
+    # past this a search costs seconds of a worker (about 2.5 s at 20 MB); such a body keeps the recipe's 400
+    MAX_SEARCH_BYTES = 4 << 20
 
     def __init__(self, protocol_name: str, parse: Callable[[bytes], object]) -> None:
         """
@@ -94,6 +96,8 @@ class BodyErrors:
                     return None
                 _, end = locator.span([])
                 return self._data_error("", text, locator, end)
+            if len(body) > self.MAX_SEARCH_BYTES:
+                return None
             list_path = self._locate(root, message)
             if list_path is None:
                 return None

@@ -10,7 +10,7 @@ marked user message and put back for rendering.
 import datetime
 import json
 import re
-from collections.abc import Sequence
+import uuid
 from dataclasses import dataclass
 from deepseek_recipe import Conversation
 from deepseek_recipe import LatestReminderMessage
@@ -70,15 +70,9 @@ class LatestReminders:
             list_messages: the request's `messages`, parsed
             body: the request body as sent, for the position of a deserialization error
         """
-        for index, message in enumerate(list_messages):
-            if not isinstance(message, dict) or message.get("role") != self.ROLE:
-                continue
-            content = message.get("content")
-            if not isinstance(content, str):
-                # Chat refuses this in the recipe's own deserialization; Messages, whose request type has no reminder, here
-                if not self._is_anthropic:
-                    continue
-                return self._type_error(index, content, body)
+        error = self.type_error(list_messages, body)
+        if error is not None:
+            return error
         for index, message in enumerate(list_messages):
             if not isinstance(message, dict) or message.get("role") != self.ROLE:
                 continue
@@ -118,6 +112,18 @@ class LatestReminders:
             )
         return None
 
+    def type_error(self, list_messages: list, body: bytes) -> ReminderError | None:
+        """The 422 of the first Messages reminder whose content is not text, or None. Chat's request type refuses such a
+        reminder in the recipe's own deserialization; Messages', which has no reminder, cannot."""
+        if not self._is_anthropic:
+            return None
+        for index, message in enumerate(list_messages):
+            if isinstance(message, dict) and message.get("role") == self.ROLE:
+                content = message.get("content")
+                if not isinstance(content, str):
+                    return self._type_error(index, content, body)
+        return None
+
     def _placement_message(self, index: int) -> str:
         if self._is_anthropic:
             return f"messages.{index}: a `latest_reminder` message must be immediately followed by a `user` message"
@@ -152,28 +158,31 @@ class LatestReminders:
         return "null"
 
     @classmethod
-    def mark(cls, map_body: dict) -> list[str]:
-        """Replace each reminder of a Messages body with a user message carrying a marker; return the reminders' contents.
+    def mark(cls, map_body: dict) -> dict[str, str]:
+        """Replace each reminder of a Messages body with a user message carrying a marker; return each marker's content.
 
         The recipe's Messages request has no reminder role, and its conversion keeps each user message on its own, so
-        the marker comes out as one user message that `restore` turns back into the reminder.
+        the marker comes out as one user message that `restore` turns back into the reminder. Every request draws its
+        own random markers, and only an exact marker is restored, so no text a client sends can pass for one.
         """
-        list_contents = []
+        map_contents = {}
+        prefix = f"{cls.MARKER}{uuid.uuid4().hex}-"
         for message in map_body.get("messages") or []:
             if isinstance(message, dict) and message.get("role") == cls.ROLE:
+                marker = f"{prefix}{len(map_contents)}"
+                map_contents[marker] = message["content"]
                 message["role"] = "user"
-                list_contents.append(message["content"])
-                message["content"] = f"{cls.MARKER}{len(list_contents) - 1}"
-        return list_contents
+                message["content"] = marker
+        return map_contents
 
     @classmethod
-    def restore(cls, conversation: Conversation, list_contents: Sequence[str]) -> Conversation:
+    def restore(cls, conversation: Conversation, map_contents: dict[str, str]) -> Conversation:
         """The conversation with each marked user message turned back into its reminder."""
         list_messages: list[Message] = []
         for message in conversation.messages:
-            content = message.content
-            if message.role == "user" and content.startswith(cls.MARKER):
-                list_messages.append(LatestReminderMessage(list_contents[int(content[len(cls.MARKER) :])]))
+            content = message.content if message.role == "user" else None
+            if content in map_contents:
+                list_messages.append(LatestReminderMessage(map_contents[content]))
             else:
                 list_messages.append(message)
         map_format = {}

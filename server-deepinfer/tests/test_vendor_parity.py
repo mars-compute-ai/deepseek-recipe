@@ -10,6 +10,7 @@ from deepseek_recipe import InferenceFinishReason
 from deepseek_recipe import PromptUsage
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import MockBackend
+from deepinfer_server.body_errors import BodyErrors
 from deepinfer_server.body_location import BodyLocator
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.forced_tools import ForcedToolChoice
@@ -601,3 +602,20 @@ def test_the_error_search_is_bounded(backend) -> None:
     response = post_raw(backend, "chat_completions", body)
     assert response.status_code in (400, 422)
     assert time.perf_counter() - start < 10
+
+
+def test_a_logit_bias_array_is_ignored(backend) -> None:
+    """DeepSeek's API answers a Chat logit_bias given as an array with 200 and ignores it, so does this service."""
+    body = {"model": MODEL, "max_tokens": 16, "messages": [{"role": "user", "content": QUESTION}], "logit_bias": [1]}
+    response = make_client(backend).post(MAP_PATHS["chat_completions"], json=body)
+    assert response.status_code == 200, response.text
+    assert backend.list_requests[-1].sampling_adjustments is None
+
+
+def test_a_body_past_the_search_size_keeps_the_400(backend) -> None:
+    """A body over 4 MiB is not searched for its fault: it keeps the recipe's 400 rather than spending seconds."""
+    list_messages = [{"role": "user", "content": "x" * 1000} for _ in range(4500)] + [{"role": "user", "content": 123}]
+    body = json.dumps({"model": MODEL, "messages": list_messages}).encode()
+    assert len(body) > BodyErrors.MAX_SEARCH_BYTES
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code == 400, response.text

@@ -1,5 +1,5 @@
 {
- "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines.",
+ "source": "DeepSeek API (deepseek-flash), 12-04 ~02:30Z, 1b02675b's type-error scan; request ids removed. Each request is sent as Python's json.dumps writes it, which the positions count in. P2- cases: the second probe (12-04 ~02:50Z); a case with \"body\" is sent as that text, a pretty-printed body whose line and column count its lines. EDGE- cases: 1b02675b's review of #26 (vendor_edge/), sent as Python's default json.dumps writes them (ASCII escapes).",
  "cases": [
   {
    "case": "T-chat-assistant_tool_calls-dict",
@@ -1521,6 +1521,55 @@
      }
     ]
    }
+  },
+  {
+   "case": "EDGE-E2-messages-reminder-last-and-max_tokens-str",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"5\", expected u32 at line 1 column 45",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": \"5\", \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"latest_reminder\", \"content\": \"2026-12-04,Friday,Singapore,Web,English\"}]}"
+  },
+  {
+   "case": "EDGE-E2b-messages-bad-reminder-fields-and-temperature-str",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"x\", expected f32 at line 1 column 200",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\", \"content\": \"2026-12-04\"}, {\"role\": \"user\", \"content\": \"hi\"}], \"temperature\": \"x\"}"
+  },
+  {
+   "case": "EDGE-E3-messages-reminder-ok-and-assistant-content-int",
+   "protocol": "messages",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[2].content: expected a string or a list at line 1 column 245",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"latest_reminder\", \"content\": \"2026-12-04,Friday,Singapore,Web,English\"}, {\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"assistant\", \"content\": 5}, {\"role\": \"user\", \"content\": \"hi\"}]}"
+  },
+  {
+   "case": "EDGE-E3b-chat-reminder-last-and-max_tokens-str",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: max_tokens: invalid type: string \"5\", expected u32 at line 1 column 45",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": \"5\", \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}, {\"role\": \"latest_reminder\", \"content\": \"2026-12-04,Friday,Singapore,Web,English\"}]}"
+  },
+  {
+   "case": "EDGE-E5-chat-messages0-number",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: messages[0]: invalid type: integer `5`, expected internally tagged enum ChatCompletionRequestMessage at line 1 column 93",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [5]}"
+  },
+  {
+   "case": "EDGE-E8-chat-unicode-before-fault",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: temperature: invalid type: string \"x\", expected f32 at line 1 column 192",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"\\u65e5\\u672c\\u8a9e\\u306e\\u30c6\\u30ad\\u30b9\\u30c8\"}], \"temperature\": \"x\"}"
+  },
+  {
+   "case": "EDGE-E10-chat-tools-function-str-2",
+   "protocol": "chat",
+   "status": 422,
+   "message": "Failed to deserialize the JSON body into the target type: tools[0].function: invalid type: integer `5`, expected struct RequestFunctionObject at line 1 column 172",
+   "body": "{\"model\": \"deepseek-flash\", \"max_tokens\": 5, \"thinking\": {\"type\": \"disabled\"}, \"messages\": [{\"role\": \"user\", \"content\": \"hi\"}], \"tools\": [{\"type\": \"function\", \"function\": 5}]}"
   }
  ]
 }

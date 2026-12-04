@@ -283,6 +283,7 @@ class Service:
     # the recipe's rejection of a body that is JSON but does not fit the request type
     RE_UNKNOWN_VARIANT = re.compile(r"^invalid request body: (unknown variant `(.*?)`, expected .*)$", re.DOTALL)
     LOCATE_SENTINEL = "deepinfer-locate"
+    RE_ERROR_POSITION = re.compile(r" at line (\d+) column (\d+)$")
     MAX_LOCATE_CANDIDATES = 8
     RE_CHAT_ROLE_PATH = re.compile(r"^messages\[\d+\]\.role$")
     CHAT_ROLES_EXPECTED = "expected one of `system`, `user`,"
@@ -536,12 +537,11 @@ class Service:
         body_sent = body
         body = self._recipe_body(protocol, body)
         list_reminder_messages = self._reminder_messages(protocol, body)
-        list_reminder_contents: list[str] = []
+        map_reminder_contents: dict[str, str] = {}
         if protocol.is_anthropic and list_reminder_messages is not None:
-            self._check_reminders(protocol, list_reminder_messages, body_sent)
             # the recipe's Messages request has no reminder role: carry each through conversion as a marked user message
             map_reminder_body = json.loads(body)
-            list_reminder_contents = LatestReminders.mark(map_reminder_body)
+            map_reminder_contents = LatestReminders.mark(map_reminder_body)
             body = json.dumps(map_reminder_body).encode()
         try:
             protocol_request = protocol.request_type(body)
@@ -549,9 +549,9 @@ class Service:
             if self.RE_MEDIA_NOT_SERVED.search(str(error)):
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
-            raise self._body_error(protocol, str(error), body, body_sent) from error
-        if not protocol.is_anthropic and list_reminder_messages is not None:
-            # after the recipe's deserialization, whose errors DeepSeek's API reports first
+            raise self._first_body_error(protocol, str(error), body, body_sent, list_reminder_messages) from error
+        if list_reminder_messages is not None:
+            # after deserialization, whose errors DeepSeek's API reports first
             self._check_reminders(protocol, list_reminder_messages, body_sent)
         model = protocol_request.model
         map_body = self._fields_checked_here(protocol, body)
@@ -584,8 +584,8 @@ class Service:
                 param=param,
             )
         prompt_conversation = converted.conversation
-        if list_reminder_contents:
-            prompt_conversation = LatestReminders.restore(prompt_conversation, list_reminder_contents)
+        if map_reminder_contents:
+            prompt_conversation = LatestReminders.restore(prompt_conversation, map_reminder_contents)
         rendered = self._encoding.render_conversation(prompt_conversation)
         if rendered.image_sources and not self._backend.serves_images():
             if not self._backend.is_ready():
@@ -720,6 +720,34 @@ class Service:
         is_reminder = any(isinstance(m, dict) and m.get("role") == LatestReminders.ROLE for m in list_messages)
         return list_messages if is_reminder else None
 
+    def _first_body_error(
+        self,
+        protocol: Protocol,
+        message: str,
+        body: bytes,
+        body_sent: bytes,
+        list_reminder_messages: list | None,
+    ) -> ServiceError:
+        """The error of a body the recipe could not read, or of a Messages reminder whose content is not text when that
+        comes first in the body: serde stops at the first fault it meets, and the marked body hid the reminder's."""
+        error = self._body_error(protocol, message, body, body_sent)
+        if not protocol.is_anthropic or list_reminder_messages is None:
+            return error
+        reminder_error = LatestReminders(protocol.is_anthropic).type_error(list_reminder_messages, body_sent)
+        if reminder_error is None:
+            return error
+        reminder_position = self._error_position(reminder_error.message)
+        position = self._error_position(str(error))
+        if position is not None and position < reminder_position:
+            return error
+        return ServiceError(reminder_error.message, self.STATUS_UNPROCESSABLE, "invalid_request_error", code="invalid_request_error")
+
+    @classmethod
+    def _error_position(cls, message: str) -> tuple[int, int] | None:
+        """The line and column a body error names, or None for one without."""
+        match = cls.RE_ERROR_POSITION.search(message)
+        return None if match is None else (int(match.group(1)), int(match.group(2)))
+
     def _check_reminders(self, protocol: Protocol, list_messages: list, body_sent: bytes) -> None:
         """Refuse a request whose reminders break DeepSeek's rules: 400, or 422 for a Messages reminder that is not text."""
         error = LatestReminders(protocol.is_anthropic).check(list_messages, body_sent)
@@ -816,6 +844,9 @@ class Service:
         map_body = json.loads(body)
         if not isinstance(map_body, dict):
             return {}
+        if protocol.name == "chat_completions" and isinstance(map_body.get("logit_bias"), list):
+            # DeepSeek's API reads and ignores a logit_bias given as an array (12-04 type-error scan): so does this
+            del map_body["logit_bias"]
         if protocol.name == "chat_completions" and map_body.get("logit_bias"):
             if not self._backend.serves_sampling_adjustments():
                 raise ServiceError(

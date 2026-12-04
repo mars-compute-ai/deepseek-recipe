@@ -120,10 +120,9 @@ def test_one_penalty_alone() -> None:
         {"5": "high"},
         {"5": True},
         {str(i): 1 for i in range(301)},
-        [5, 1],
     ],
     ids=["text_key", "negative_key", "fraction_key", "non_ascii_digits", "beyond_vocab", "above_100", "below_minus_100",
-         "string_value", "bool_value", "301_entries", "list"],
+         "string_value", "bool_value", "301_entries"],
 )
 def test_logit_bias_refused_as_deepinfer_would(logit_bias) -> None:
     spy = SpyBackend(is_serving=True)
@@ -131,6 +130,14 @@ def test_logit_bias_refused_as_deepinfer_would(logit_bias) -> None:
     assert response.status_code == 400, response.text
     assert response.json()["error"]["param"] == "logit_bias"
     assert not spy.list_requests
+
+
+def test_a_logit_bias_array_is_ignored_as_deepseek_does() -> None:
+    """DeepSeek's API reads a logit_bias array and ignores it (12-04 type-error scan): 200, no bias reaches the engine."""
+    spy = SpyBackend(is_serving=True)
+    response = chat(spy, logit_bias=[5, 1])
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].sampling_adjustments is None
 
 
 @pytest.mark.parametrize("logit_bias", [{str(VOCAB_SIZE - 1): 100, "0": -100}, {str(i): 0.5 for i in range(300)}],
