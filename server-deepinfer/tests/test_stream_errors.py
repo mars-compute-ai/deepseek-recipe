@@ -1,6 +1,7 @@
-"""A request the backend fails: before the first frame it gets its own status; once the headers have gone, the body
-ends with the protocol's own error (Raven's decision, 12-04), where it used to end cut off, a 200 with an empty body or
-a stream without its last event."""
+"""A request the backend fails: before the engine takes it, or a body before its end, it gets its own status; once a
+stream's headers have gone (with its first frames, when the engine took it), the stream ends with the protocol's own
+error (Raven's decisions, 12-04), where it used to end cut off, a 200 with an empty body or a stream without its last
+event."""
 
 import json
 import pytest
@@ -47,25 +48,52 @@ def post(backend, protocol: str, is_stream: bool, heartbeat_seconds: float = 15.
 @pytest.mark.parametrize(
     ("error", "status", "message"),
     [
-        (BackendError("the engine ended the request: ADD_REFUSED: rejected"), 503, Service.ENGINE_BUSY_MESSAGE),
+        (BackendError("the engine ended the request: ADD_REFUSED: top_logprobs 30 > 20"), 500, Service.ENGINE_FAILED_MESSAGE),
         (BackendError("prompt rank 0 failed: Traceback"), 500, Service.ENGINE_FAILED_MESSAGE),
+        (BackendError("the engine is starting"), 503, Service.ENGINE_STARTING_MESSAGE),
         (RuntimeError("a bug"), 500, Service.ENGINE_FAILED_MESSAGE),
     ],
-    ids=["refused", "rank_failed", "unexpected"],
+    ids=["refused", "rank_failed", "starting", "unexpected"],
 )
-@pytest.mark.parametrize("num_chunks", [0, 1], ids=["at_once", "after_ready"])
-def test_a_failure_before_the_first_token_gets_its_status(
-    protocol: str, is_stream: bool, error, status, message, num_chunks: int
-) -> None:
-    """Before any token, even past the ready chunk whose frames (a stream's role chunk, response.created) carry none,
-    as under P/D when the completion rank rejects a handoff the prompt rank has prefilled."""
-    response = post(FailingBackend(num_chunks, error), protocol, is_stream)
+def test_a_request_the_engine_does_not_take_gets_its_status(protocol: str, is_stream: bool, error, status, message) -> None:
+    """Refused or failed before the engine took it (no ready chunk): no header has gone, so the status is the
+    error's. A refusal is deterministic (sampling limits, a token id out of range), so it is a 500, not a 503 a client
+    would retry; only an engine still starting is a 503."""
+    response = post(FailingBackend(0, error), protocol, is_stream)
     assert response.status_code == status, response.text
     map_body = response.json()
     if protocol == "messages":
         assert map_body["type"] == "error"
     assert map_body["error"]["message"] == message
-    assert "Traceback" not in response.text and "a bug" not in response.text
+    assert "Traceback" not in response.text and "a bug" not in response.text and "top_logprobs" not in response.text
+
+
+@pytest.mark.parametrize("protocol", list(MAP_BODIES))
+def test_a_body_the_engine_fails_after_taking_it_gets_its_status(protocol: str) -> None:
+    """A non-streaming body has nothing to send before its end, so a failure after the engine took it is a status."""
+    response = post(FailingBackend(1, BackendError("prompt rank 0 failed")), protocol, False)
+    assert response.status_code == 500, response.text
+    assert response.json()["error"]["message"] == Service.ENGINE_FAILED_MESSAGE
+
+
+@pytest.mark.parametrize("protocol", list(MAP_BODIES))
+def test_a_stream_sends_its_first_frames_once_the_engine_took_it(protocol: str) -> None:
+    """As at DeepSeek's API, the headers and the frames without a token (the role chunk, message_start,
+    response.created) leave during the prefill, once the engine took the request, before the first token; a failure
+    after them is the protocol's error event."""
+    response = post(FailingBackend(1, BackendError("prompt rank 0 failed")), protocol, True)
+    assert response.status_code == 200, response.text
+    list_events = events(response.text)
+    assert len(list_events) >= 2
+    if protocol == "chat_completions":
+        assert '"role":"assistant"' in list_events[0][1]
+        assert list_events[-1][1] == "[DONE]"
+    elif protocol == "messages":
+        assert list_events[0][0] == "message_start"
+        assert list_events[-1][0] == "error"
+    else:
+        assert list_events[0][0] == "response.created"
+        assert list_events[-1][0] == "response.failed"
 
 
 def test_a_failure_after_a_keepalive_ends_a_body_with_the_error_envelope() -> None:
@@ -104,7 +132,7 @@ def test_a_messages_stream_ends_with_an_error_event() -> None:
     assert response.status_code == 200
     name, data = events(response.text)[-1]
     assert name == "error"
-    assert json.loads(data) == {"type": "error", "error": {"type": "overloaded_error", "message": Service.ENGINE_BUSY_MESSAGE}}
+    assert json.loads(data) == {"type": "error", "error": {"type": "api_error", "message": Service.ENGINE_FAILED_MESSAGE}}
     assert all(name != "message_stop" for name, _ in events(response.text))
 
 
@@ -122,3 +150,34 @@ def test_a_responses_stream_ends_with_response_failed() -> None:
     list_sequence = [json.loads(data)["sequence_number"] for _, data in list_events]
     assert list_sequence == list(range(len(list_events)))
 
+
+
+def test_a_client_gone_before_the_headers_ends_the_request_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """While the headers wait, a disconnected client ends the engine request at once, not at the keep-alive (N1 of
+    1b02675b's review)."""
+    import asyncio
+
+    from deepinfer_server import service as service_module
+
+    backend = FailingBackend(10_000, None, token_interval_seconds=5.0)
+    closed = []
+    original = service_module._Relay.close
+
+    async def record_close(self) -> None:
+        closed.append(True)
+        await original(self)
+
+    monkeypatch.setattr(service_module._Relay, "close", record_close)
+
+    async def gone(self, request) -> None:
+        await asyncio.sleep(0.05)
+
+    monkeypatch.setattr(service_module.Service, "_wait_for_disconnect", gone)
+    client = make_client(backend, heartbeat_seconds=30.0)
+    import time
+
+    start = time.monotonic()
+    response = client.post(MAP_PATHS["chat_completions"], json={**MAP_BODIES["chat_completions"], "stream": False})
+    assert time.monotonic() - start < 2.0
+    assert response.status_code == 499
+    assert closed

@@ -8,6 +8,7 @@ Run from server-deepinfer/ with `PYTHONPATH=. python -m pytest tests`.
 
 import base64
 import json
+import re
 import math
 import multiprocessing
 import os
@@ -866,12 +867,13 @@ def test_an_image_before_the_ranks_report_is_a_503(monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.parametrize("is_logprobs", [False, True], ids=["plain", "logprobs"])
 @pytest.mark.parametrize("is_stream", [False, True], ids=["body", "stream"])
-def test_a_rejected_handoff_is_a_503(
+def test_a_rejected_handoff_is_a_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, is_stream: bool, is_logprobs: bool
 ) -> None:
-    """What a client sees when the completion rank rejects the handoff: no token was sent (under P/D the first token
-    the client sees is the completion rank's admission), so the headers have not gone either, and the request gets a
-    503 a retry may get past, at once, rather than a 200 with an empty body."""
+    """What a client sees when the completion rank rejects the handoff: the prompt rank had taken the request, so a
+    stream has sent its headers and first frames, and ends with an error chunk and [DONE]; a body, which sends nothing
+    before its end, gets a 500. A rejection is deterministic (the completion rank's add_request refusing the same
+    request), so it is no 503 a client would retry. Either way it comes at once."""
     monkeypatch.setenv(ADDED_DIR_ENV, str(tmp_path))
     monkeypatch.setenv(ORDER_ENV, "logprobs_first")
     monkeypatch.setenv(PD_REJECT_ENV, "1")
@@ -881,8 +883,16 @@ def test_a_rejected_handoff_is_a_503(
         map_logprobs = {"logprobs": True, "top_logprobs": 2} if is_logprobs else {}
         start = time.monotonic()
         response = client.post("/v1/chat/completions", json={**CHAT_BASE, "stream": is_stream, **map_logprobs})
-        assert response.status_code == 503, response.text
-        assert response.json()["error"]["type"] == "overloaded_error"
+        if is_stream:
+            assert response.status_code == 200, response.text
+            list_data = [block.removeprefix("data: ") for block in response.text.split("\n\n") if block.startswith("data: ")]
+            assert json.loads(list_data[-2])["error"]["type"] == "api_error"
+            assert list_data[-1] == "[DONE]"
+            # the role chunk only: no token was sent
+            assert not re.search(r'"content":"[^"]', response.text)
+        else:
+            assert response.status_code == 500, response.text
+            assert response.json()["error"]["type"] == "api_error"
         # the prompt rank's log probabilities wait for no admitted token: the end is released at once
         assert time.monotonic() - start < DeepInferBackend.HANDOFF_LOGPROBS_TIMEOUT_SECONDS / 3
     finally:

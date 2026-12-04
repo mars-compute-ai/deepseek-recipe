@@ -11,15 +11,17 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 - **A request the engine fails is answered, not cut off.** The headers used to leave at once, so a request the engine
   failed or refused got a 200 with an empty body, or a stream without its last event or `[DONE]`.
-  - The headers now wait for the first frame with a token, or until a keep-alive is due. A request that fails before
-    either gets its own status in the protocol's error envelope: 503 `overloaded_error` when the engine could not take
-    it now (under P/D, a handoff the completion rank rejects), which a retry may get past, and 500 `api_error`
-    otherwise. The engine's own words go to the access log only.
+  - The headers now wait until the engine has taken the request. A stream then sends them with its first frames (the
+    role chunk, `message_start`, `response.created`) during the prefill, as DeepSeek's API does, before the first
+    token; a non-streaming body sends them with the body, or with a keep-alive when one is due.
+  - A request the engine refuses or fails before that gets its own status in the protocol's error envelope: 500
+    `api_error` (a refusal of one request, such as a sampling limit, is deterministic, so it is not a 503 a client
+    would retry), or 503 `overloaded_error` while the engine is starting. The engine's own words go to the access log
+    only.
   - Once the headers have gone, the body ends with the protocol's error: a Chat error chunk and `data: [DONE]`, a
     Messages `error` event, a Responses `response.failed` (the response of its `response.created`, failed, at the next
     sequence number), or, for a non-streaming body behind keep-alive newlines, the error envelope.
-  - The frames without a token (a stream's role chunk, Responses `response.created` and `response.in_progress`) leave
-    with the first token, in the same write, so the time to the first token a client measures is unchanged. (#30)
+  - A client that disconnects while the headers wait ends the engine request at once. (#30)
 - **An unknown enum value is a 422.** A request whose field holds a value the request type does not know (Chat or
   Messages `thinking.type: "auto"`, Chat `messages[0].role: "foo"`, Responses `reasoning.effort: "auto"`) was a 400
   with the recipe's `invalid request body: unknown variant …` message. It is now a 422, as on DeepSeek's API:

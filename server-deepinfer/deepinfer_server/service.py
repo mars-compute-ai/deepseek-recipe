@@ -182,8 +182,8 @@ class PreparedRequest:
     generation: GenerationRequest
 
 
-class _Preamble(str):
-    """Frames sent before any token, such as a stream's first chunk with the role, which the headers may wait past."""
+_CLIENT_GONE = object()
+"""What `_first_item` returns when the client disconnected before the headers."""
 
 
 @dataclass(frozen=True)
@@ -325,10 +325,13 @@ class Service:
     STATUS_BAD_REQUEST = 400
     STATUS_UNPROCESSABLE = 422
     STATUS_UNAVAILABLE = 503
-    ENGINE_BUSY_MESSAGE = "the engine could not take the request now; retry it"
+    ENGINE_STARTING_MESSAGE = "the model is starting"
     ENGINE_FAILED_MESSAGE = "the engine failed while serving the request"
-    # a BackendError's words for an engine that could not take the request yet, rather than one that failed
-    LIST_RETRYABLE_MARKERS = ["ADD_REFUSED", "the engine is starting"]
+    # a BackendError's words for an engine that cannot take requests yet; every refusal of one request (ADD_REFUSED:
+    # sampling limits, a token id out of range, a handoff the completion rank rejects for the same) is deterministic,
+    # so it is a failure, not something a retry gets past
+    LIST_RETRYABLE_MARKERS = ["the engine is starting"]
+    DISCONNECT_POLL_SECONDS = 0.25
     SET_SERVER_IMAGE_ERRORS = {"Client", "TokenBudget"}
     IMAGE_UNSUPPORTED_MESSAGE = (
         "You have uploaded an unsupported image. Please make sure your image is valid and has one of the "
@@ -604,30 +607,19 @@ class Service:
             keepalive = self.KEEPALIVE_JSON
             media_type = "application/json"
         relay = _Relay(self._protocol_body(prepared))
-        # the headers wait for the first frame with a token, or until a keep-alive is due: a request that fails before
-        # either (under P/D, a handoff the completion rank rejects) gets its own status instead of a 200 with an empty
-        # body; the frames without a token before it leave with it
-        list_preamble: list[str] = []
-        deadline = time.monotonic() + self._config.heartbeat_seconds
+        # the headers wait for the first frame, which a stream sends once the engine has taken the request (the role
+        # chunk, message_start, response.created, during the prefill, as DeepSeek's API does), or until a keep-alive is
+        # due: a request the engine refuses or fails before either gets its own status instead of a 200 with an empty
+        # body
         try:
-            while True:
-                try:
-                    first = await asyncio.wait_for(relay.queue.get(), timeout=max(0.0, deadline - time.monotonic()))
-                except TimeoutError:
-                    first = keepalive
-                if not isinstance(first, _Preamble):
-                    break
-                list_preamble.append(first)
+            first = await self._first_item(relay, request, keepalive)
         except BaseException:
             await relay.close()
             raise
-        if isinstance(first, str) and list_preamble:
-            first = "".join(list_preamble) + (first if first != keepalive else "")
-            if not first:
-                first = keepalive
-        elif first is None and list_preamble:
-            first = "".join(list_preamble)
-            relay.queue.put_nowait(None)
+        if first is _CLIENT_GONE:
+            await relay.close()
+            self._finish_log(map_log, start_time, 499, "disconnected before the headers", None)
+            return Response(status_code=499)
         if isinstance(first, _PumpFailure):
             await relay.close()
             error = self._generation_error(first.error)
@@ -773,13 +765,11 @@ class Service:
         inference = self._backend.generate(prepared.generation)
         try:
             while not processor.finished:
-                is_ready = False
                 try:
                     chunk = await anext(inference)
                 except StopAsyncIteration:
                     list_outputs = processor.finish()
                 else:
-                    is_ready = chunk.kind == "ready"
                     list_outputs = self._push(processor, chunk, is_stream)
                 if is_stream:
                     # the frames of one chunk leave as one write
@@ -790,8 +780,7 @@ class Service:
                         data = output.to_json() if thinking_tokens is None else thinking_tokens.event(output.to_json())
                         list_frames.append(f"{prefix}data: {data}\n\n")
                     if list_frames:
-                        # the frames of the ready chunk carry no token: the headers may wait past them
-                        yield _Preamble("".join(list_frames)) if is_ready else "".join(list_frames)
+                        yield "".join(list_frames)
                 else:
                     for output in list_outputs:
                         response.accumulate(output)
@@ -1170,14 +1159,37 @@ class Service:
             await relay.close()
             self._finish_log(map_log, start_time, 200, state, usage)
 
+    async def _first_item(self, relay: "_Relay", request: Request, keepalive: str):
+        """The relay's first item, the keep-alive when none comes within the heartbeat, or `_CLIENT_GONE` when the
+        client disconnects first: the request is then ended at once, not when the headers would have left."""
+        get = asyncio.ensure_future(relay.queue.get())
+        watch = asyncio.ensure_future(self._wait_for_disconnect(request))
+        try:
+            done, _ = await asyncio.wait({get, watch}, timeout=self._config.heartbeat_seconds, return_when=asyncio.FIRST_COMPLETED)
+            if get in done:
+                return get.result()
+            if watch in done:
+                return _CLIENT_GONE
+            return keepalive
+        finally:
+            for task in (get, watch):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(get, watch, return_exceptions=True)
+
+    async def _wait_for_disconnect(self, request: Request) -> None:
+        """Return once the client has gone; the body is already read, so only `http.disconnect` can arrive."""
+        while not await request.is_disconnected():
+            await asyncio.sleep(self.DISCONNECT_POLL_SECONDS)
+
     def _generation_error(self, error: BaseException) -> ServiceError:
-        """The error a client gets for a request the backend failed: 503 when the engine could not take it now, which a
-        retry may get past, otherwise 500. The engine's own words go to the access log only."""
+        """The error a client gets for a request the backend failed: 503 while the engine is starting, which a retry
+        gets past, otherwise 500. The engine's own words go to the access log only."""
         if isinstance(error, ServiceError):
             return error
         text = str(error) or type(error).__name__
         if any(marker in text for marker in self.LIST_RETRYABLE_MARKERS):
-            return ServiceError(self.ENGINE_BUSY_MESSAGE, self.STATUS_UNAVAILABLE, "overloaded_error", detail=text)
+            return ServiceError(self.ENGINE_STARTING_MESSAGE, self.STATUS_UNAVAILABLE, "overloaded_error", detail=text)
         return ServiceError(self.ENGINE_FAILED_MESSAGE, self.STATUS_INTERNAL, "api_error", detail=text)
 
     def _failure_body(self, prepared: PreparedRequest, error: ServiceError, tracker: "_ResponsesTracker") -> str:
