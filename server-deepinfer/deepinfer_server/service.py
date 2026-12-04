@@ -296,8 +296,6 @@ class Service:
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
     LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
-    LOGIT_BIAS_NOT_SERVED_MESSAGE = "logit_bias is not supported by this deployment, which applies no token biases."
-    LOGIT_BIAS_MAX_ENTRIES = 300
     PENALTY_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which applies no repetition penalties."
     # the Anthropic Messages API takes temperature in [0, 1]; the recipe's shared check is the OpenAI range [0, 2]
     MESSAGES_TEMPERATURE_MESSAGE = "Invalid temperature value, the valid range of temperature is [0, 1]"
@@ -946,16 +944,17 @@ class Service:
     def _fields_checked_here(self, protocol: Protocol, body: bytes) -> dict:
         """Check the request fields the recipe's conversion lets through, and return the body when one is present.
 
-        - Chat `logit_bias`, `presence_penalty`, `frequency_penalty`: the recipe range-checks the penalties and drops
-          all three. A backend that applies them gets them (`_sampling_adjustments`); otherwise a non-empty
-          `logit_bias` and a non-zero penalty are refused rather than ignored, as log probabilities are.
+        - Chat `presence_penalty`, `frequency_penalty`: the recipe range-checks them and drops them. A backend that
+          applies them gets them (`_sampling_adjustments`); otherwise a non-zero penalty is refused rather than
+          ignored, as log probabilities are. `logit_bias` is not checked here: DeepSeek's API takes it in any shape
+          and with any value and applies none of it (logit_bias probe of 12-04), so it is accepted and never sent.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
         - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it. The
           schema deliberately stays out of the prompt: DeepSeek's API does not count it as input (32 tokens, not 166).
         The body is parsed only when it names one of these fields, so most requests pay nothing.
         """
         if protocol.name == "chat_completions":
-            list_markers = [b'"logit_bias"', b'"presence_penalty"', b'"frequency_penalty"']
+            list_markers = [b'"presence_penalty"', b'"frequency_penalty"']
         elif protocol.name == "messages":
             list_markers = [b'"temperature"', b'"output_config"']
         else:
@@ -965,15 +964,6 @@ class Service:
         map_body = json.loads(body)
         if not isinstance(map_body, dict):
             return {}
-        if protocol.name == "chat_completions" and isinstance(map_body.get("logit_bias"), list):
-            # DeepSeek's API reads and ignores a logit_bias given as an array (12-04 type-error scan): so does this
-            del map_body["logit_bias"]
-        if protocol.name == "chat_completions" and map_body.get("logit_bias"):
-            if not self._backend.serves_sampling_adjustments():
-                raise ServiceError(
-                    self.LOGIT_BIAS_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error", param="logit_bias"
-                )
-            self._check_logit_bias(map_body["logit_bias"])
         if protocol.name == "chat_completions" and not self._backend.serves_sampling_adjustments():
             for name in ("presence_penalty", "frequency_penalty"):
                 value = map_body.get(name)
@@ -991,34 +981,13 @@ class Service:
                 raise ServiceError(self.MESSAGES_TEMPERATURE_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
         return map_body
 
-    def _check_logit_bias(self, logit_bias) -> None:
-        """Refuse what DeepInfer's SamplingParams would refuse, with a 400 naming `logit_bias`, before the request is
-        queued: under P/D an engine-side refusal reaches the client as a rejected stream, not as a 400."""
-
-        def refuse(message: str) -> None:
-            raise ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error", param="logit_bias")
-
-        if not isinstance(logit_bias, dict):
-            refuse("Invalid logit_bias value, it must map token ids to biases")
-        if len(logit_bias) > self.LOGIT_BIAS_MAX_ENTRIES:
-            refuse(f"Invalid logit_bias value, it holds at most {self.LOGIT_BIAS_MAX_ENTRIES} token ids")
-        vocab_size = self._backend.vocab_size()
-        for key, bias in logit_bias.items():
-            if not (isinstance(key, str) and key.isascii() and key.isdecimal()):
-                refuse(f"Invalid logit_bias key {key!r}, a token id must be a non-negative integer")
-            if vocab_size is not None and int(key) >= vocab_size:
-                refuse(f"Invalid logit_bias key {key!r}, token ids are below {vocab_size}")
-            if isinstance(bias, bool) or not isinstance(bias, (int, float)) or not -100 <= bias <= 100:
-                refuse(f"Invalid logit_bias value for token {key}, the valid range of a bias is [-100, 100]")
-
     def _sampling_adjustments(self, protocol: Protocol, map_body: dict) -> dict | None:
-        """Chat's `logit_bias` and penalties for the backend, when it applies them: only those set to something
-        other than nothing or zero, so a request without them reaches the engine exactly as before."""
+        """Chat's penalties for the backend, when it applies them: only those set to something other than zero, so a
+        request without them reaches the engine exactly as before. `logit_bias` is never among them: DeepSeek's API
+        ignores it, and applying it would make the output differ from the vendor's."""
         if protocol.name != "chat_completions" or not map_body or not self._backend.serves_sampling_adjustments():
             return None
         map_adjustments = {}
-        if map_body.get("logit_bias"):
-            map_adjustments["logit_bias"] = {int(key): float(bias) for key, bias in map_body["logit_bias"].items()}
         for name in ("presence_penalty", "frequency_penalty"):
             value = map_body.get(name)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0:

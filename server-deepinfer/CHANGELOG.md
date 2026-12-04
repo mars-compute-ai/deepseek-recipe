@@ -27,6 +27,10 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   400 `Failed to parse the request body as JSON: <path>: expected value at …`. Of the vendor's 76-request scan, 75
   match; the one left is the `at '': ` before a schema error's reason. A body over 1 MiB is not searched for its
   fault and keeps the 400. (#26)
+- **Chat `logit_bias` is accepted in any shape and with any value, and never applied**, as on DeepSeek's API, which
+  takes it unchecked and ignores it (logit_bias probe of 12-04: no bias moved an output or a log probability). It
+  was refused with a 400, unless empty or an array, by a backend without token biases, and checked and applied by one
+  with them. Applying it would make outputs differ from the vendor's. (#29)
 - **A missing field inside a message is named at that message**, at the end of its reading, where it was named at the
   body's root; and a non-text reminder content that is a scalar is positioned after it, as serde does. (#29)
 - **A field given twice is a 422**, ``duplicate field `<key>` ``, on the objects where DeepSeek's API was seen to
