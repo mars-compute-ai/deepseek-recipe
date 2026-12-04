@@ -1,0 +1,31 @@
+# Changelog
+
+This file lists the changes to `server-deepinfer`, the three-protocol API (Chat Completions, Responses, Messages)
+over the DeepInfer engine, that clients can see: status codes, error bodies, usage fields and accepted requests.
+The recipe's own crates and Python package keep theirs in the repository's `CHANGELOG.md`. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## Unreleased
+
+### Changed
+
+- **An unknown enum value is a 422.** A request whose field holds a value the request type does not know (Chat or
+  Messages `thinking.type: "auto"`, Chat `messages[0].role: "foo"`, Responses `reasoning.effort: "auto"`) was a 400
+  with the recipe's `invalid request body: unknown variant …` message. It is now a 422, as on DeepSeek's API:
+  `Failed to deserialize the JSON body into the target type: <path>: unknown variant … at line L column C`, the
+  position counted in the bytes the client sent. Chat and Responses carry `error.code: "invalid_request_error"`
+  (it was `null`). The vendor comparison covers Chat and Messages; the Responses 422 follows the same rule. When the
+  value cannot be placed at a single path (more than 8 occurrences, or a body that is not UTF-8 or nests deeper than
+  128 levels), the 400 stays. (#21)
+- **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
+  longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the
+  vendor's case, not 166). This reverts #19. (#21)
+
+### Added
+
+- **Messages `usage.output_tokens_details.thinking_tokens`** in thinking mode: in a whole body, and in the final
+  `message_delta` of a stream (not in `message_start`). As on DeepSeek's API, it is present whenever thinking is on
+  and absent when thinking is off. An empty thinking block reports 0; the vendor has not been seen with a count of 0,
+  so whether it sends 0 there is unverified. (#21)
+- **Chat `developer` messages** are read as `system` messages, at the start or later in the conversation; they were
+  refused with a 400. (#21)
