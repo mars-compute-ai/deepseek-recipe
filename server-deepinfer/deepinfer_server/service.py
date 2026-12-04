@@ -38,6 +38,7 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import InferenceBackend
+from deepinfer_server.body_location import BodyLocator
 
 
 @dataclass(frozen=True)
@@ -184,6 +185,7 @@ class ServiceError(Exception):
         error_type: the error type of the protocol's envelope
         param: the request parameter at fault, which the OpenAI envelope names
         detail: what only the access log records, such as the image fetcher's own error
+        code: the error code the OpenAI envelope carries, None for most errors
     """
 
     def __init__(
@@ -193,12 +195,14 @@ class ServiceError(Exception):
         error_type: str,
         param: str | None = None,
         detail: str | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_type = error_type
         self.param = param
         self.detail = detail
+        self.code = code
 
 
 class Service:
@@ -235,6 +239,7 @@ class Service:
     STATUS_UNAUTHORIZED = 401
     STATUS_INTERNAL = 500
     STATUS_BAD_REQUEST = 400
+    STATUS_UNPROCESSABLE = 422
     STATUS_UNAVAILABLE = 503
     SET_SERVER_IMAGE_ERRORS = {"Client", "TokenBudget"}
     IMAGE_UNSUPPORTED_MESSAGE = (
@@ -270,6 +275,9 @@ class Service:
     MEDIA_NOT_SERVED_MESSAGE = "Video and audio input are not supported by this model; send text and images only."
     # the content-part types of video and audio in Chat (video_url, input_audio), Responses (input_video, input_audio)
     # and Messages (video, audio), which the recipe's request types reject as unknown variants
+    # the recipe's rejection of a body that is JSON but does not fit the request type
+    RE_UNKNOWN_VARIANT = re.compile(r"^invalid request body: (unknown variant `(.*?)`, expected .*)$", re.DOTALL)
+    BODY_DATA_ERROR_PREFIX = "Failed to deserialize the JSON body into the target type: "
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
     LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
@@ -517,7 +525,7 @@ class Service:
             if self.RE_MEDIA_NOT_SERVED.search(str(error)):
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
-            raise ServiceError(str(error), self.STATUS_BAD_REQUEST, "invalid_request_error") from error
+            raise self._body_error(str(error), body) from error
         model = protocol_request.model
         map_body = self._fields_checked_here(protocol, body)
         converted = protocol_request.convert(
@@ -618,6 +626,28 @@ class Service:
             with CancelScope(shield=True):
                 await inference.aclose()
             processor.close()
+
+    def _body_error(self, message: str, body: bytes) -> ServiceError:
+        """The rejection of a body the recipe could not read into its request type.
+
+        DeepSeek's API answers a value its request type does not know, such as `thinking.type` "auto", with a 422
+        whose message names the value's path and the position just after it in the body, as serde_path_to_error and
+        serde_json print them. The recipe's error has neither, so the value is found in the body; when it occurs at
+        no single path, or the error is of another kind, the request keeps the recipe's 400.
+        """
+        match = self.RE_UNKNOWN_VARIANT.match(message)
+        if match is not None:
+            list_found = BodyLocator(body).find(match.group(2))
+            if len(list_found) == 1:
+                found = list_found[0]
+                path = "" if found.path == "." else f"{found.path}: "
+                return ServiceError(
+                    f"{self.BODY_DATA_ERROR_PREFIX}{path}{match.group(1)} at line {found.line} column {found.column}",
+                    self.STATUS_UNPROCESSABLE,
+                    "invalid_request_error",
+                    code="invalid_request_error",
+                )
+        return ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error")
 
     def _fields_checked_here(self, protocol: Protocol, body: bytes) -> dict:
         """Check the request fields the recipe's conversion lets through, and return the body when one is present.
@@ -861,7 +891,7 @@ class Service:
         if protocol.is_anthropic:
             content = {"type": "error", "error": {"type": error.error_type, "message": str(error)}}
         else:
-            content = {"error": {"message": str(error), "type": error.error_type, "param": error.param, "code": None}}
+            content = {"error": {"message": str(error), "type": error.error_type, "param": error.param, "code": error.code}}
         return JSONResponse(content, status_code=error.status_code)
 
     def _with_request_id(
