@@ -392,6 +392,7 @@ GRAMMAR_TOOLS = [
         "type": "object", "properties": {}, "additionalProperties": False}}},
     {"type": "function", "function": {"name": "optional", "parameters": {
         "type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "object"}}}}},
+    {"type": "function", "function": {"name": "undeclared", "parameters": {"type": "object", "required": ["q"]}}},
 ]
 
 
@@ -419,6 +420,8 @@ def call_block(name: str, *list_parameters: str) -> str:
         (call_block("optional"), True),
         (call_block("optional", parameter("b", False, '{"html": "<p>x</p> a</ b<</c"}')), True),
         (call_block("optional", parameter("a", True, "x"), parameter("b", False, "{}")), True),
+        (call_block("get_time", parameter("city", True, "if a << b and c </ d or e <//f <")), True),
+        (call_block("undeclared", parameter("q", False, "[1]")), True),
         (ANSWER, False),
         (call_block("search", parameter("q", True, "x")), False),
         (call_block("get_time", parameter("city", True, "x"), parameter("n", False, "Paris")), False),
@@ -433,12 +436,17 @@ def call_block(name: str, *list_parameters: str) -> str:
         (call_block("optional").replace(f'">\n\n</{DSML} invoke>', f'">\n</{DSML} invoke>'), False),
         (call_block("optional", parameter("b", False, f'{{"k": "a</{DSML} parameter>"}}')), False),
         (call_block("optional", parameter("b", False, f'{{"k": "a<</{DSML}"}}')), False),
+        (call_block("get_time", parameter("city", True, f"a<</{DSML} parameter>b")), False),
+        (call_block("get_time", parameter("city", True, f"a</</{DSML} parameter>b")), False),
+        (call_block("undeclared"), False),
     ],
     ids=["call", "html_value", "value_ends_in_lt", "typed_values", "untyped_as_text", "no_parameters",
-         "any_parameters", "closed_schema_empty", "optional_none", "json_string_with_html", "optional_both", "text", "tool_not_allowed", "integer_not_json", "integer_as_text",
+         "any_parameters", "closed_schema_empty", "optional_none", "json_string_with_html", "optional_both", "text_with_lt_and_slashes",
+         "required_but_undeclared", "text", "tool_not_allowed", "integer_not_json", "integer_as_text",
          "required_missing", "repeated", "out_of_schema_order", "boolean_not_json", "closed_schema_parameter",
          "value_holds_the_closing_tag", "block_not_closed", "optional_empty_without_line",
-         "json_string_holds_the_closing_tag", "json_string_holds_lt_then_the_closing_tag"],
+         "json_string_holds_the_closing_tag", "json_string_holds_lt_then_the_closing_tag",
+         "text_holds_lt_then_the_closing_tag", "text_holds_lt_slash_then_the_closing_tag", "required_undeclared_missing"],
 )
 def test_tool_grammar_admits_only_well_formed_calls(text: str, is_accepted: bool) -> None:
     """Compiled by xgrammar over the model's vocabulary, as the engine compiles it, and fed the real token ids: the
@@ -529,3 +537,16 @@ def test_forced_rewrite_keeps_a_lone_surrogate_escaped() -> None:
     body = json.dumps({"model": MODEL, "messages": [], "tools": tools, "tool_choice": "required"}).encode()
     forced = ForcedToolChoice.from_body("chat_completions", body)
     assert b"\\ud800" in forced.body
+
+
+def test_a_forced_call_drops_the_messages_format(backend) -> None:
+    """A Messages named tool in thinking mode with output_config.format: the answer is the call, so the request
+    carries the grammar and no format constraint."""
+    body = {"model": MODEL, "max_tokens": 4096, "messages": [{"role": "user", "content": WEATHER}],
+            "tools": MESSAGES_TOOLS, "tool_choice": {"type": "tool", "name": "get_time"},
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}}}
+    response = make_client(backend).post(MAP_PATHS["messages"], json=body)
+    assert response.status_code == 200, response.text
+    request = backend.list_requests[-1]
+    assert request.tool_call_grammar is not None
+    assert request.output_constraint is None

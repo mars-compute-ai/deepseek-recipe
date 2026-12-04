@@ -171,7 +171,13 @@ class ForcedToolChoice:
                 ForcedParameter(name_parameter, cls._value_rule(map_schema), name_parameter in set_required)
                 for name_parameter, map_schema in map_properties.items()
             ]
-            allows_any = not map_properties and schema.get("additionalProperties") is not False
+            # a name `required` lists but `properties` does not declare is still written, with any value
+            list_parameters += [
+                ForcedParameter(name_parameter, "any_value", True)
+                for name_parameter in (list_required if isinstance(list_required, list) else [])
+                if isinstance(name_parameter, str) and name_parameter not in map_properties
+            ]
+            allows_any = not list_parameters and schema.get("additionalProperties") is not False
             list_tools.append(ForcedTool(tool["name"], list_parameters, allows_any))
         return list_tools
 
@@ -191,8 +197,11 @@ class ForcedToolChoice:
         'array_value ::= "false\\">" ws array ws',
         'object_value ::= "false\\">" ws object ws',
         'any_value ::= text_value | "false\\">" ws json ws',
-        # a text value may hold anything but the parameter's closing tag
-        'text ::= ([^<] | "<" [^/] | "</" [^｜])* ("<" | "</")?',
+        # a text value may hold anything but "</｜", the start of the closing tag the parser cuts at: after "<",
+        # then after "</", the next character decides, so a "<" right before the closing tag cannot hide it
+        'text ::= "" | [^<] text | "<" text_after_lt',
+        'text_after_lt ::= "" | "<" text_after_lt | "/" text_after_slash | [^</] text',
+        'text_after_slash ::= "" | "<" text_after_lt | [^<｜] text',
         "json ::= object | array | string | number | \"true\" | \"false\" | \"null\"",
         'object ::= "{" ws (string ws ":" ws json ws ("," ws string ws ":" ws json ws)*)? "}"',
         'array ::= "[" ws (json ws ("," ws json ws)*)? "]"',

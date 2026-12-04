@@ -553,6 +553,9 @@ class Service:
             tool_call_grammar = forced.grammar()
         options = converted.inference_options
         output_constraint = self._messages_output_constraint(protocol, map_body, model)
+        if tool_call_grammar is not None:
+            # a forced call's answer is the call: a Messages output_config.format has no text left to shape
+            output_constraint = None
         if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
             param = "logprobs" if options.top_logprobs is None else "top_logprobs"
             raise ServiceError(
