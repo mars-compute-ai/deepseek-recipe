@@ -224,3 +224,18 @@ def test_a_failed_pd_image_warmup_turns_images_off(pd_images: DeepInferBackend) 
     assert report["detail"].startswith("images turned off")
     assert not pd_images.serves_images()
     assert any('"images": "off"' in message for message in list_messages)
+
+
+@pytest.mark.parametrize("backend", [False], indirect=True, ids=["ep"])
+def test_a_warmup_that_raises_ends_failed_with_its_reason(backend: DeepInferBackend, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Any exception from a warm-up phase, not only a BackendError, ends the warm-up as failed with the reason, so the
+    backend reports ready and /health says why instead of answering 503 for good."""
+
+    async def raise_error() -> None:
+        raise ModuleNotFoundError("No module named 'PIL'")
+
+    monkeypatch.setattr(backend, "_warm_up_phases", raise_error)
+    backend.start()
+    wait_until(backend.is_ready)
+    report = backend.warmup_report()
+    assert (report["state"], report["detail"]) == ("failed", "ModuleNotFoundError: No module named 'PIL'")

@@ -595,6 +595,12 @@ class DeepInferBackend(InferenceBackend):
         except BackendError as error:
             self._warmup_report.detail = str(error)
             self._warmup_report.state = "failed"
+        except Exception as error:
+            # any other failure still ends the warm-up with its reason: otherwise the report stays "running" and
+            # /health answers 503 for good, saying nothing
+            logger.exception("the warm-up failed")
+            self._warmup_report.detail = f"{type(error).__name__}: {error}"
+            self._warmup_report.state = "failed"
         else:
             self._warmup_report.state = "done"
         finally:
@@ -828,13 +834,15 @@ class DeepInferBackend(InferenceBackend):
                 continue
             if isinstance(message, RankStatus):
                 if message.state == EngineRank.STATE_READY:
-                    self._set_ready_ranks.add((message.pd_role, message.dp_rank))
+                    # what the rank serves first, then the rank: a request that sees the last rank ready, which makes
+                    # the engine up, then also sees whether images are served, rather than a moment of 400s
                     if self._min_top_logprobs is None or message.max_top_logprobs < self._min_top_logprobs:
                         self._min_top_logprobs = message.max_top_logprobs
                     if message.pd_role == EngineRank.ROLE_COMPLETION:
                         self._is_completion_taking_images = (
                             self._is_completion_taking_images is not False and message.accepts_image_tokens
                         )
+                    self._set_ready_ranks.add((message.pd_role, message.dp_rank))
                 else:
                     self._fail_in_flight(f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}")
                 if len(self._set_ready_ranks) == self._num_ranks:

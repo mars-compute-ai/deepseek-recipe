@@ -1,0 +1,7 @@
+# The service's own imports; the DeepInfer engine and its dependencies come with the engine's environment
+deepseek-recipe==0.2.0
+fastapi>=0.115,<1
+uvicorn>=0.34,<1
+# the image warm-up writes its images with Pillow and draws their pixels with NumPy
+numpy>=1.26
+Pillow>=10
