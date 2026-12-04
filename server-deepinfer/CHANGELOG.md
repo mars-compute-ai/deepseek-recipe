@@ -24,7 +24,8 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 ### Added
 
 - **Messages `usage.output_tokens_details.thinking_tokens`** in thinking mode: in a whole body, and in the final
-  `message_delta` of a stream (not in `message_start`). It is present whenever thinking is on, 0 included, and absent
-  when thinking is off, as on DeepSeek's API. (#21)
+  `message_delta` of a stream (not in `message_start`). As on DeepSeek's API, it is present whenever thinking is on
+  and absent when thinking is off. An empty thinking block reports 0; the vendor has not been seen with a count of 0,
+  so whether it sends 0 there is unverified. (#21)
 - **Chat `developer` messages** are read as `system` messages, at the start or later in the conversation; they were
   refused with a 400. (#21)
