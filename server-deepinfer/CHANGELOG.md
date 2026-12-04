@@ -18,6 +18,15 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   comparison covers Chat, Messages and Responses (`reasoning.effort: "auto"` gets the same 422). When the
   value cannot be placed at a single path (more than 8 occurrences, or a body that is not UTF-8 or nests deeper than
   128 levels), the 400 stays. (#21)
+- **Any value the request type cannot read is a 422**, as on DeepSeek's API, not only an unknown enum value:
+  `Failed to deserialize the JSON body into the target type: <path>: <serde text> at line L column C`. This covers a
+  wrong JSON type, a number out of range and a missing field. The path stops where the vendor's serde reads a value
+  whole: a Chat message, a Messages message's content, Responses `input`, Chat `stop` and `tool_choice`, Messages
+  `system`. The position is where serde reports it. Type names follow the vendor's (`ThinkingOptions`,
+  `MessageParam`, …). A tag given a number (`thinking.type`, Messages `role`, `reasoning.effort`) gets the vendor's
+  400 `Failed to parse the request body as JSON: <path>: expected value at …`. Of the vendor's 76-request scan, 74
+  match. The two left are Chat `logit_bias` given an array (refused here, accepted there) and the `at '': ` before a
+  schema error's reason. (#26)
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the
   vendor's case, not 166). This reverts #19. (#21)

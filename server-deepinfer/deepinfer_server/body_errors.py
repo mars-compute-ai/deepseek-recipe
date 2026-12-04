@@ -1,0 +1,227 @@
+"""A body the recipe cannot read, answered as DeepSeek's API answers it (vendor scan of 12-04, 76 requests).
+
+DeepSeek's API reads a body with serde_path_to_error, so a body that is JSON but does not fit the request type gets a
+422 whose message names the value's path and serde_json's position:
+`Failed to deserialize the JSON body into the target type: <path>: <serde text> at line L column C`.
+The recipe's error has the same serde text but neither path nor position, so the value is found here: by removing
+parts of the body and seeing which removal changes the recipe's error.
+
+The path and the position follow what serde prints for the vendor's request types. Where the fault lies inside a
+value serde reads as a whole first (an enum, a field of several forms), the path stops at that value and the position
+is where serde finished reading it.
+"""
+
+import copy
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from deepinfer_server.body_location import BodyLocator
+
+
+@dataclass(frozen=True)
+class BodyError:
+    """The vendor's answer to a body the recipe could not read.
+
+    Attributes:
+        status: 422, or 400 for the cases the vendor answers as a JSON syntax error
+        message: the error message without the request id
+    """
+
+    status: int
+    message: str
+
+
+class BodyErrors:
+    """Turn the recipe's `invalid request body: <serde text>` into DeepSeek's answer, for one protocol."""
+
+    PREFIX_RECIPE = "invalid request body: "
+    PREFIX_DATA = "Failed to deserialize the JSON body into the target type: "
+    PREFIX_SYNTAX = "Failed to parse the request body as JSON: "
+    STATUS_DATA = 422
+    STATUS_SYNTAX = 400
+    # a tag given a number: the vendor's tag reader takes a string or a map and reports a syntax error
+    TEXT_TAG_NOT_STRING = "expected string or map"
+    # a Chat role given a number
+    TEXT_ROLE_NOT_STRING = "expected variant identifier"
+    # the recipe's type names where the vendor's differ
+    MAP_TYPE_NAMES = {
+        "struct ChatCompletionThinking": "struct ThinkingOptions",
+        "struct MessagesThinking": "struct ThinkingOptions",
+        "enum ChatCompletionResponseFormat": "enum ResponseFormat",
+        "struct ChatCompletionStreamOptions": "struct StreamOptions",
+        "enum MessagesMessage": "enum MessageParam",
+        "enum MessagesToolChoice": "enum AnthropicToolChoice",
+        "struct MessagesMetadata": "struct Metadata",
+        "struct ResponsesReasoningConfig": "struct ResponsesApiReasoningConfig",
+        "struct ResponsesTextConfig": "struct ResponsesApiTextConfig",
+    }
+    # fields of several forms the vendor reads as a whole: a fault anywhere in one is reported at the end of the
+    # object that holds it
+    MAP_WHOLE_FIELDS = {"chat_completions": {"stop", "tool_choice"}, "messages": {"system"}, "responses": set()}
+    MAX_PARSES = 64
+
+    def __init__(self, protocol_name: str, parse: Callable[[bytes], object]) -> None:
+        """
+        Args:
+            protocol_name: "chat_completions", "messages" or "responses"
+            parse: the recipe's reading of a body, raising ValueError with its message as for the request
+        """
+        self._protocol_name = protocol_name
+        self._parse = parse
+        self._num_parses = 0
+
+    def answer(self, message: str, body: bytes, body_sent: bytes) -> BodyError | None:
+        """The vendor's answer to the recipe's `message` for `body`, or None when the fault cannot be placed.
+
+        Args:
+            message: the recipe's error, `invalid request body: <serde text>`
+            body: the body the recipe read, which `parse` reads again with parts removed
+            body_sent: the body as the client sent it, for the position; the same JSON structure as `body`
+        """
+        if not message.startswith(self.PREFIX_RECIPE):
+            return None
+        text = message[len(self.PREFIX_RECIPE) :]
+        try:
+            root = json.loads(body)
+        except (ValueError, RecursionError):
+            return None
+        locator = BodyLocator(body_sent)
+        try:
+            if text.startswith("missing field "):
+                # serde reports a missing field at the end of the object that lacks it, with no path for the body itself
+                if not isinstance(root, dict):
+                    return None
+                _, end = locator.span([])
+                return self._data_error("", text, locator, end)
+            list_path = self._locate(root, message)
+            if list_path is None:
+                return None
+            return self._error(list_path, text, root, locator)
+        except (ValueError, IndexError, KeyError, RecursionError):
+            return None
+
+    def _error(self, list_path: list, text: str, root, locator: BodyLocator) -> BodyError:
+        text = self._vendor_text(text)
+        if self._is_message(list_path) and isinstance(self._value(root, list_path), dict):
+            # a message is read whole (Chat: tagged by role; Messages: adjacently tagged): the text tells whether the
+            # role is at fault, the only field whose fault the vendor names apart
+            text_role = self.TEXT_ROLE_NOT_STRING if self._protocol_name == "chat_completions" else self.TEXT_TAG_NOT_STRING
+            is_role = text.endswith(text_role)
+            if is_role and "role" in self._value(root, list_path):
+                list_path = [*list_path, "role"]
+            elif self._protocol_name == "messages":
+                list_path = [*list_path, "content", "*"]
+            else:
+                list_path = [*list_path, "*"]
+        elif self._protocol_name == "responses" and list_path == ["input"] and isinstance(self._value(root, list_path), list):
+            list_path = ["input", "*"]
+        if text.startswith("invalid type: ") and text.endswith(self.TEXT_TAG_NOT_STRING):
+            _, end = locator.span(list_path)
+            line, column = locator.line_column(end)
+            return BodyError(
+                self.STATUS_SYNTAX,
+                f"{self.PREFIX_SYNTAX}{self._path_text(list_path)}: expected value at line {line} column {column}",
+            )
+        list_shown, index = self._shown(list_path, root, locator)
+        return self._data_error(self._path_text(list_shown), text, locator, index)
+
+    def _shown(self, list_path: list, root, locator: BodyLocator) -> tuple[list, int]:
+        """The path the vendor prints and the index its position is at, for a fault at `list_path`."""
+        protocol = self._protocol_name
+        if list_path and list_path[0] in self.MAP_WHOLE_FIELDS[protocol]:
+            _, end = locator.span([])
+            return list_path[:1], end
+        is_message = len(list_path) >= 2 and list_path[0] == "messages" and isinstance(list_path[1], int)
+        if protocol == "chat_completions" and is_message and list_path[2:] != ["role"] and len(list_path) > 2:
+            # a Chat message is an enum tagged by its role, read whole: list_path ends in "*", somewhere inside it
+            _, end = locator.span(list_path[:2])
+            return list_path[:2], locator.after_separator(end)
+        if protocol == "messages" and is_message and list_path[2:3] == ["content"]:
+            # a Messages message is an adjacently tagged enum, read whole
+            _, end = locator.span(list_path[:2])
+            return list_path[:3], end
+        if protocol == "responses" and list_path[:1] == ["input"] and len(list_path) > 1:
+            # input is a string or a list of items, read whole
+            _, end = locator.span(["input"])
+            return ["input"], end
+        start, end = locator.span(list_path)
+        value = self._value(root, list_path)
+        # serde reports a map or a sequence where something else was expected before reading it, a scalar after
+        return list_path, start if isinstance(value, (dict, list)) else end
+
+    def _data_error(self, path: str, text: str, locator: BodyLocator, index: int) -> BodyError:
+        line, column = locator.line_column(index)
+        shown = f"{path}: " if path else ""
+        return BodyError(self.STATUS_DATA, f"{self.PREFIX_DATA}{shown}{text} at line {line} column {column}")
+
+    def _vendor_text(self, text: str) -> str:
+        for name, vendor_name in self.MAP_TYPE_NAMES.items():
+            if text.endswith(name):
+                return text[: -len(name)] + vendor_name
+        return text
+
+    def _locate(self, root, message: str) -> list | None:
+        """The path of the value the recipe's error is about: the deepest part whose removal changes the error.
+
+        Each level is halved: the keys or items of the current value are split, and a removal that changes the error
+        holds the fault. A value none of whose parts changes it is the fault itself.
+        """
+        list_path: list = []
+        node = root
+        while isinstance(node, (dict, list)) and not self._is_whole(list_path):
+            list_keys = list(node) if isinstance(node, dict) else list(range(len(node)))
+            if not list_keys or not self._is_changed(root, list_path, list_keys, message):
+                break
+            while len(list_keys) > 1:
+                half = list_keys[: len(list_keys) // 2]
+                list_keys = half if self._is_changed(root, list_path, half, message) else list_keys[len(half) :]
+            list_path.append(list_keys[0])
+            node = node[list_keys[0]]
+        return list_path
+
+    def _is_whole(self, list_path: list) -> bool:
+        """Whether the vendor reads the value at `list_path` whole, so a fault inside it is reported there."""
+        if list_path[:1] and list_path[0] in self.MAP_WHOLE_FIELDS[self._protocol_name]:
+            return True
+        if self._is_message(list_path):
+            return True
+        return self._protocol_name == "responses" and list_path == ["input"]
+
+    def _is_message(self, list_path: list) -> bool:
+        """Whether `list_path` is one Chat or Messages message, which serde reads whole."""
+        is_message = len(list_path) == 2 and list_path[0] == "messages" and isinstance(list_path[1], int)
+        return is_message and self._protocol_name in ("chat_completions", "messages")
+
+    def _is_changed(self, root, list_path: list, list_keys: list, message: str) -> bool:
+        """Whether removing `list_keys` from the value at `list_path` changes the recipe's error."""
+        if self._num_parses >= self.MAX_PARSES:
+            raise ValueError("too many parses to place the error")
+        self._num_parses += 1
+        variant = copy.deepcopy(root)
+        holder = self._value(variant, list_path)
+        if isinstance(holder, dict):
+            for key in list_keys:
+                del holder[key]
+        else:
+            for index in sorted(list_keys, reverse=True):
+                del holder[index]
+        try:
+            self._parse(json.dumps(variant).encode())
+        except ValueError as error:
+            return str(error) != message
+        return True
+
+    @staticmethod
+    def _value(root, list_path: list):
+        node = root
+        for step in list_path:
+            node = node[step]
+        return node
+
+    @staticmethod
+    def _path_text(list_path: list) -> str:
+        """The path as serde_path_to_error prints it: `a.b[0].c`."""
+        text = ""
+        for step in list_path:
+            text += f"[{step}]" if isinstance(step, int) else (f".{step}" if text else step)
+        return text

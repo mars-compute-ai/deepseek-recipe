@@ -38,6 +38,7 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import InferenceBackend
+from deepinfer_server.body_errors import BodyErrors
 from deepinfer_server.body_location import BodyLocator
 from deepinfer_server.body_location import StringValue
 from deepinfer_server.forced_tools import ForcedToolChoice
@@ -548,7 +549,7 @@ class Service:
             if self.RE_MEDIA_NOT_SERVED.search(str(error)):
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
-            raise self._body_error(protocol, str(error), body_sent) from error
+            raise self._body_error(protocol, str(error), body, body_sent) from error
         if not protocol.is_anthropic and list_reminder_messages is not None:
             # after the recipe's deserialization, whose errors DeepSeek's API reports first
             self._check_reminders(protocol, list_reminder_messages, body_sent)
@@ -732,7 +733,7 @@ class Service:
         """The body as the recipe reads it: on Chat, with developer messages made system messages."""
         return self._developer_as_system(body) if protocol.name == "chat_completions" else body
 
-    def _body_error(self, protocol: Protocol, message: str, body: bytes) -> ServiceError:
+    def _body_error(self, protocol: Protocol, message: str, body: bytes, body_sent: bytes) -> ServiceError:
         """The rejection of a body the recipe could not read into its request type.
 
         DeepSeek's API answers a value its request type does not know, such as `thinking.type` "auto", with a 422
@@ -748,7 +749,13 @@ class Service:
         has confirmed it yet.
         """
         match = self.RE_UNKNOWN_VARIANT.match(message)
-        found = None if match is None else self._value_at_fault(protocol, message, match.group(2), body)
+        if match is None:
+            # any other value the request type cannot read: a 422 (or the vendor's 400) naming its path and position
+            answer = BodyErrors(protocol.name, protocol.request_type).answer(message, body, body_sent)
+            if answer is None:
+                return ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error")
+            return ServiceError(answer.message, answer.status, "invalid_request_error", code="invalid_request_error")
+        found = self._value_at_fault(protocol, message, match.group(2), body_sent)
         if found is None:
             return ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error")
         path = "" if found.path == "." else f"{found.path}: "

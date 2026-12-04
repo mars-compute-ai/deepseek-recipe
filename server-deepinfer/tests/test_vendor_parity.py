@@ -3,6 +3,7 @@
 import json
 import time
 import types
+from pathlib import Path
 import pytest
 from deepseek_recipe import InferenceChunk
 from deepseek_recipe import InferenceFinishReason
@@ -192,7 +193,7 @@ def test_a_large_body_is_located_in_linear_time(backend) -> None:
 def test_a_body_full_of_matches_is_refused_in_linear_time(backend) -> None:
     """50 000 occurrences of the unknown value: the walk stops at 9, past the cap of 8, and the recipe's 400 stands
     at once instead of a position computed from the start for every match."""
-    map_body = {"model": MODEL, "messages": [{"role": "user", "content": ["auto"] * 50000}],
+    map_body = {"model": MODEL, "messages": [{"role": "user", "content": QUESTION}], "extra": ["auto"] * 50000,
                 "thinking": {"type": "auto"}}
     body = json.dumps(map_body).encode()
     start = time.perf_counter()
@@ -568,3 +569,35 @@ def test_a_forced_call_drops_the_messages_format(backend) -> None:
     request = backend.list_requests[-1]
     assert request.tool_call_grammar is not None
     assert request.output_constraint is None
+
+
+VENDOR_TYPE_ERRORS = json.loads((Path(__file__).parent / "data" / "vendor_type_errors.json").read_text())["cases"]
+MAP_VENDOR_PROTOCOLS = {"chat": "chat_completions", "messages": "messages", "responses": "responses"}
+
+
+@pytest.mark.parametrize("case", VENDOR_TYPE_ERRORS, ids=[case["case"] for case in VENDOR_TYPE_ERRORS])
+def test_a_body_the_request_type_cannot_read_gets_the_vendors_answer(backend, case: dict) -> None:
+    """Each of the vendor's answers to a body of the wrong shape, word for word, path and position included: 422
+    `Failed to deserialize the JSON body into the target type: <path>: <serde text> at line L column C`, or for a tag
+    given a number the vendor's 400 `Failed to parse the request body as JSON: <path>: expected value at …`. The
+    request is the vendor's, sent with the bytes it was sent with; it fails before the model name is read."""
+    body = json.dumps(case["request"], ensure_ascii=False).encode()
+    response = post_raw(backend, MAP_VENDOR_PROTOCOLS[case["protocol"]], body)
+    assert response.status_code == case["status"], response.text
+    map_error = response.json()["error"]
+    assert map_error["message"] == case["message"]
+    assert map_error["type"] == "invalid_request_error"
+    if case["protocol"] != "messages":
+        assert map_error["code"] == "invalid_request_error"
+    assert not backend.list_requests
+
+
+def test_the_error_search_is_bounded(backend) -> None:
+    """A body whose error cannot be placed within the parse budget keeps the recipe's 400, quickly."""
+    list_messages = [{"role": "user", "content": f"m{index}"} for index in range(5000)]
+    list_messages.append({"role": "user", "content": 123})
+    body = json.dumps({"model": MODEL, "messages": list_messages}).encode()
+    start = time.perf_counter()
+    response = post_raw(backend, "chat_completions", body)
+    assert response.status_code in (400, 422)
+    assert time.perf_counter() - start < 10
