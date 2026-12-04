@@ -383,9 +383,57 @@ def test_forced_tool_grammar_reaches_deepinfer_sampling(backend) -> None:
                                        "trigger_token_ids": [2]}
 
 
-def test_tool_grammar_admits_only_a_tool_call_block() -> None:
-    """Compiled by xgrammar over the model's vocabulary, as the engine compiles it: the encoding's own tool-call block
-    passes and may end, while text, a tool not allowed and an unclosed block do not."""
+GRAMMAR_TOOLS = [
+    {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {
+        "city": {"type": "string"}, "n": {"type": "integer"}, "opts": {}, "flag": {"type": "boolean"}},
+        "required": ["city"]}}},
+    {"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}},
+    {"type": "function", "function": {"name": "closed", "parameters": {
+        "type": "object", "properties": {}, "additionalProperties": False}}},
+]
+
+
+def parameter(name: str, is_string: bool, value: str) -> str:
+    return f'<{DSML} parameter name="{name}" string="{str(is_string).lower()}">{value}</{DSML} parameter>'
+
+
+def call_block(name: str, *list_parameters: str) -> str:
+    inner = "\n".join(list_parameters)
+    return f'\n\n<{DSML} calls>\n<{DSML} invoke name="{name}">\n{inner}\n</{DSML} invoke>\n</{DSML} calls>'
+
+
+@pytest.mark.parametrize(
+    ("text", "is_accepted"),
+    [
+        (call_block("get_time", parameter("city", True, "Paris")), True),
+        (call_block("get_time", parameter("city", True, "<b>Paris</b> <br/> a</")), True),
+        (call_block("get_time", parameter("city", True, "a<")), True),
+        (call_block("get_time", parameter("city", True, "x"), parameter("n", False, "-12"),
+                    parameter("opts", False, '{"a": [1, 2.5e-05, null]}'), parameter("flag", False, "true")), True),
+        (call_block("get_time", parameter("city", True, "x"), parameter("opts", True, "hello")), True),
+        (call_block("ping"), True),
+        (call_block("ping", parameter("q", True, "hi"), parameter("k", False, "[1]")), True),
+        (call_block("closed"), True),
+        (ANSWER, False),
+        (call_block("search", parameter("q", True, "x")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("n", False, "Paris")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("n", True, "3")), False),
+        (call_block("get_time", parameter("n", False, "3")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("city", True, "y")), False),
+        (call_block("get_time", parameter("n", False, "3"), parameter("city", True, "x")), False),
+        (call_block("get_time", parameter("city", True, "x"), parameter("flag", False, "yes")), False),
+        (call_block("closed", parameter("q", True, "hi")), False),
+        (call_block("get_time", parameter("city", True, f"a</{DSML} parameter>b")), False),
+        (call_block("get_time", parameter("city", True, "x")).removesuffix(f"\n</{DSML} calls>"), False),
+    ],
+    ids=["call", "html_value", "value_ends_in_lt", "typed_values", "untyped_as_text", "no_parameters",
+         "any_parameters", "closed_schema_empty", "text", "tool_not_allowed", "integer_not_json", "integer_as_text",
+         "required_missing", "repeated", "out_of_schema_order", "boolean_not_json", "closed_schema_parameter",
+         "value_holds_the_closing_tag", "block_not_closed"],
+)
+def test_tool_grammar_admits_only_well_formed_calls(text: str, is_accepted: bool) -> None:
+    """Compiled by xgrammar over the model's vocabulary, as the engine compiles it, and fed the real token ids: the
+    encoding's own tool-call block with schema-typed values passes and may end; anything else does not."""
     xgrammar = pytest.importorskip("xgrammar")
     transformers = pytest.importorskip("transformers")
     from test_guards import TOKENIZER_PATH  # noqa: PLC0415
@@ -393,21 +441,74 @@ def test_tool_grammar_admits_only_a_tool_call_block() -> None:
     tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_file=str(TOKENIZER_PATH),
                                                      eos_token="<｜end▁of▁sentence｜>")
     compiler = xgrammar.GrammarCompiler(xgrammar.TokenizerInfo.from_huggingface(tokenizer, vocab_size=len(tokenizer)))
-    body = {"model": MODEL, "messages": [], "tools": CHAT_TOOLS,
-            "tool_choice": {"type": "function", "function": {"name": "get_time"}}}
+    body = {"model": MODEL, "messages": [], "tools": GRAMMAR_TOOLS, "tool_choice": "required"}
     grammar = compiler.compile_grammar(
         ForcedToolChoice.from_body("chat_completions", json.dumps(body).encode()).grammar()
     )
+    matcher = xgrammar.GrammarMatcher(grammar)
+    is_matched = all(matcher.accept_token(token_id) for token_id in TOKENIZER.encode(text))
+    assert (is_matched and matcher.accept_token(tokenizer.eos_token_id)) == is_accepted
 
-    def is_accepted(text: str) -> bool:
-        matcher = xgrammar.GrammarMatcher(grammar)
-        return all(matcher.accept_token(token_id) for token_id in TOKENIZER.encode(text)) and matcher.accept_token(
-            tokenizer.eos_token_id
+
+class BlockBackend(ThinkingBackend):
+    """The mock, answering with a short thinking block and then a given tool-call block, as a model off the grammar
+    could."""
+
+    def __init__(self, block: str) -> None:
+        super().__init__()
+        self._block = block
+
+    async def generate(self, request: GenerationRequest):
+        self.list_requests.append(request)
+        yield InferenceChunk.ready(
+            prompt_usage=PromptUsage(prompt_tokens=request.prompt_tokens, prompt_cache_hit_tokens=0),
+            system_fingerprint=request.system_fingerprint,
         )
+        for token_id in TOKENIZER.encode(f"think</think>{self._block}"):
+            yield InferenceChunk.tokens([token_id])
+        yield InferenceChunk.finish(finish_reason=InferenceFinishReason.Stop)
 
-    assert is_accepted(TOOL_CALL_BLOCK)
-    invoke = TOOL_CALL_BLOCK.split(f"<{DSML} calls>\n", 1)[1].removesuffix(f"\n</{DSML} calls>")
-    assert is_accepted(f"\n\n<{DSML} calls>\n{invoke}\n{invoke}\n</{DSML} calls>")
-    assert not is_accepted(ANSWER)
-    assert not is_accepted(TOOL_CALL_BLOCK.replace("get_time", "get_weather"))
-    assert not is_accepted(TOOL_CALL_BLOCK.removesuffix(f"\n</{DSML} calls>"))
+
+MAP_FORCED_BODIES = {
+    "chat_completions": {"messages": [{"role": "user", "content": WEATHER}], "thinking": {"type": "enabled"},
+                         "tools": CHAT_TOOLS, "tool_choice": "required"},
+    "responses": {"input": WEATHER, "reasoning": {"effort": "high"}, "tools": RESPONSES_TOOLS,
+                  "tool_choice": "required"},
+    "messages": {"messages": [{"role": "user", "content": WEATHER}], "tools": MESSAGES_TOOLS,
+                 "tool_choice": {"type": "tool", "name": "get_time"}},
+}
+
+
+@pytest.mark.parametrize("is_stream", [False, True], ids=["body", "stream"])
+@pytest.mark.parametrize("protocol", list(MAP_FORCED_BODIES))
+@pytest.mark.parametrize(
+    ("block", "arguments", "map_input"),
+    [
+        (call_block("get_time"), "{}", {}),
+        (call_block("get_time", parameter("city", True, "Paris"), parameter("city", True, "Rome")),
+         '{"city": "Paris", "city": "Rome"}', {"city": "Rome"}),
+        (call_block("get_time", parameter("city", False, "Paris")), '{"city": Paris}', {}),
+    ],
+    ids=["required_missing", "repeated", "string_false_not_json"],
+)
+def test_the_parser_on_a_call_the_grammar_refuses(protocol, is_stream, block, arguments, map_input) -> None:
+    """What the recipe's parser makes of a call the grammar no longer lets through, should one reach it: never an error
+    or a 500, always a tool call. A missing required parameter gives empty arguments. A repeated name gives Chat and
+    Responses `arguments` text with the key twice and Messages the last value. A string="false" value that is not
+    JSON gives Chat and Responses `arguments` that are not JSON and Messages no input."""
+    body = {"model": MODEL, "max_tokens": 4096, "stream": is_stream, **MAP_FORCED_BODIES[protocol]}
+    response = make_client(BlockBackend(block)).post(MAP_PATHS[protocol], json=body)
+    assert response.status_code == 200, response.text
+    if is_stream:
+        assert '"get_time"' in response.text
+        assert '"type":"error"' not in response.text
+        return
+    map_body = response.json()
+    if protocol == "chat_completions":
+        assert map_body["choices"][0]["finish_reason"] == "tool_calls"
+        assert map_body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"] == arguments
+    elif protocol == "responses":
+        assert next(item for item in map_body["output"] if item["type"] == "function_call")["arguments"] == arguments
+    else:
+        assert map_body["stop_reason"] == "tool_use"
+        assert next(item for item in map_body["content"] if item["type"] == "tool_use")["input"] == map_input

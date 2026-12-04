@@ -12,16 +12,34 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class ForcedParameter:
+    """One parameter a tool's schema declares.
+
+    Attributes:
+        name: its name
+        value_rule: the grammar rule of its value and `string` attribute, from its schema's type
+        is_required: whether the schema's `required` names it
+    """
+
+    name: str
+    value_rule: str
+    is_required: bool
+
+
+@dataclass(frozen=True)
 class ForcedTool:
     """One tool a forced call may use.
 
     Attributes:
         name: the function name the model writes in the call
-        list_parameters: the parameter names its schema declares, empty when it declares none
+        list_parameters: the parameters its schema declares, in the schema's order
+        allows_any_parameter: whether it takes parameters of any name: its schema declares none and does not set
+            `additionalProperties` to false
     """
 
     name: str
-    list_parameters: list[str]
+    list_parameters: list[ForcedParameter]
+    allows_any_parameter: bool
 
 
 @dataclass(frozen=True)
@@ -125,41 +143,101 @@ class ForcedToolChoice:
         list_tools = cls._tools(list_defined, "input_schema", name)
         return list_tools, is_parallel
 
-    @staticmethod
-    def _tools(list_defined: list[dict], schema_key: str, name: str | None) -> list[ForcedTool]:
+    # the value rule of each JSON Schema type: a string is text (string="true"), anything else JSON (string="false")
+    MAP_TYPE_RULES = {
+        "string": "text_value",
+        "integer": "integer_value",
+        "number": "number_value",
+        "boolean": "boolean_value",
+        "null": "null_value",
+        "array": "array_value",
+        "object": "object_value",
+    }
+
+    @classmethod
+    def _tools(cls, list_defined: list[dict], schema_key: str, name: str | None) -> list[ForcedTool]:
         list_tools = []
         for tool in list_defined:
             if not isinstance(tool.get("name"), str) or (name is not None and tool["name"] != name):
                 continue
             schema = tool.get(schema_key)
-            map_properties = schema.get("properties") if isinstance(schema, dict) else None
-            list_parameters = list(map_properties) if isinstance(map_properties, dict) else []
-            list_tools.append(ForcedTool(tool["name"], list_parameters))
+            schema = schema if isinstance(schema, dict) else {}
+            map_properties = schema.get("properties")
+            map_properties = map_properties if isinstance(map_properties, dict) else {}
+            list_required = schema.get("required")
+            set_required = set(list_required) if isinstance(list_required, list) else set()
+            list_parameters = [
+                ForcedParameter(name_parameter, cls._value_rule(map_schema), name_parameter in set_required)
+                for name_parameter, map_schema in map_properties.items()
+            ]
+            allows_any = not map_properties and schema.get("additionalProperties") is not False
+            list_tools.append(ForcedTool(tool["name"], list_parameters, allows_any))
         return list_tools
+
+    @classmethod
+    def _value_rule(cls, map_schema) -> str:
+        """The value rule of a parameter's schema; any value when its type is absent, a list or unknown."""
+        type_name = map_schema.get("type") if isinstance(map_schema, dict) else None
+        return cls.MAP_TYPE_RULES.get(type_name, "any_value") if isinstance(type_name, str) else "any_value"
+
+    # values as the V4.1 encoding renders them: a string as is, anything else as JSON with spaced separators
+    LIST_VALUE_RULES = [
+        'text_value ::= "true\\">" text',
+        'integer_value ::= "false\\">" ws "-"? int ws',
+        'number_value ::= "false\\">" ws number ws',
+        'boolean_value ::= "false\\">" ws ("true" | "false") ws',
+        'null_value ::= "false\\">" ws "null" ws',
+        'array_value ::= "false\\">" ws array ws',
+        'object_value ::= "false\\">" ws object ws',
+        'any_value ::= text_value | "false\\">" ws json ws',
+        # a text value may hold anything but the parameter's closing tag
+        'text ::= ([^<] | "<" [^/] | "</" [^｜])* ("<" | "</")?',
+        "json ::= object | array | string | number | \"true\" | \"false\" | \"null\"",
+        'object ::= "{" ws (string ws ":" ws json ws ("," ws string ws ":" ws json ws)*)? "}"',
+        'array ::= "[" ws (json ws ("," ws json ws)*)? "]"',
+        'string ::= "\\"" ([^"\\\\\\x00-\\x1f] | "\\\\" (["\\\\/bfnrt] | "u" hex hex hex hex))* "\\""',
+        "hex ::= [0-9a-fA-F]",
+        'int ::= "0" | [1-9] [0-9]*',
+        'number ::= "-"? int ("." [0-9]+)? ([eE] [+-]? [0-9]+)?',
+        "ws ::= [ \\t\\n\\r]*",
+    ]
 
     def grammar(self) -> str:
         """The EBNF (xgrammar) of the answer after the thinking block: one DSML tool-call block, nothing else.
 
-        It is the block the V4.1 encoding renders for an assistant's tool calls, so the recipe's parser reads it
-        back as tool calls. A parameter whose schema names none takes any name; a value is any text without "</".
+        It is the block the V4.1 encoding renders for an assistant's tool calls, so the recipe's parser reads it back
+        as tool calls. A tool's declared parameters come in the schema's order, each at most once, the required ones
+        always; a string parameter's value is text and any other type's is JSON of that type. A tool whose schema
+        declares no parameters takes any names and values, unless `additionalProperties` is false.
         """
         dsml = self.DSML
         list_rules = [
             f'root ::= {self._literal(f"\n\n<{dsml} calls>\n")} invokes {self._literal(f"\n</{dsml} calls>")}',
             "invokes ::= invoke" + (' ("\\n" invoke)*' if self.is_parallel else ""),
             "invoke ::= " + " | ".join(f"invoke_{index}" for index in range(len(self.list_tools))),
-            'value ::= ([^<] | "<" [^/])*',
-            'any_name ::= [^"]+',
-            f'parameter_tail ::= "\\" string=\\"" ("true" | "false") "\\">" value {self._literal(f"</{dsml} parameter>")}',
+            f"parameter_open ::= {self._literal(f'<{dsml} parameter name=\"')}",
+            f'parameter_close ::= {self._literal(f"</{dsml} parameter>")}',
+            'any_parameter ::= parameter_open [^"]+ "\\" string=\\"" any_value parameter_close',
+            *self.LIST_VALUE_RULES,
         ]
         for index, tool in enumerate(self.list_tools):
             opening = self._literal(f'<{dsml} invoke name="{tool.name}">\n')
-            closing = self._literal(f"\n</{dsml} invoke>")
-            list_rules.append(f"invoke_{index} ::= {opening} (parameter_{index} (\"\\n\" parameter_{index})*)? {closing}")
-            names = " | ".join(self._literal(name) for name in tool.list_parameters) or "any_name"
-            list_rules.append(
-                f"parameter_{index} ::= {self._literal(f'<{dsml} parameter name=\"')} ({names}) parameter_tail"
-            )
+            closing = self._literal(f"</{dsml} invoke>")
+            if tool.allows_any_parameter:
+                parameters = '("\\n" | (any_parameter "\\n")+)'
+            else:
+                list_items = []
+                for parameter in tool.list_parameters:
+                    item = (
+                        f"parameter_open {self._literal(parameter.name + '\" string=\"')} "
+                        f'{parameter.value_rule} parameter_close "\\n"'
+                    )
+                    list_items.append(f"({item})" if parameter.is_required else f"({item})?")
+                # with no parameter written, the encoding renders an empty line
+                parameters = " ".join(list_items) if any(p.is_required for p in tool.list_parameters) else (
+                    f'("\\n" | {" ".join(list_items)})' if list_items else '"\\n"'
+                )
+            list_rules.append(f"invoke_{index} ::= {opening} {parameters} {closing}")
         return "\n".join(list_rules) + "\n"
 
     @staticmethod
