@@ -694,7 +694,8 @@ class Service:
     def _value_at_fault(self, protocol: Protocol, message: str, value: str, body: bytes) -> StringValue | None:
         """The one occurrence of the unknown `value` in `body` that the recipe's error is about, or None."""
         locator = BodyLocator(body)
-        list_found = locator.find(value)
+        # one more than the cap tells a body past it, without walking for every match
+        list_found = locator.find(value, self.MAX_LOCATE_CANDIDATES + 1)
         if len(list_found) <= 1:
             return list_found[0] if list_found else None
         if len(list_found) > self.MAX_LOCATE_CANDIDATES:

@@ -25,10 +25,15 @@ class StringValue:
     end: int
 
 
+class _EnoughFound(Exception):
+    """Ends a walk that has found as many matches as were asked for."""
+
+
 class BodyLocator:
     """Walks a JSON body once and returns the string values equal to one value, with their paths and positions.
 
-    Only a match has its line and column computed, so a walk is linear in the body's length. Nesting past serde_json's
+    Only a match has its line and column computed, and the walk stops at the most matches the caller wants, so a call
+    costs the body's length times at most that many. Nesting past serde_json's
     own limit of 128 levels ends the walk with no match, as the recipe's parser would refuse such a body anyway.
     """
 
@@ -41,14 +46,19 @@ class BodyLocator:
         self._text = ""
         self._value = ""
         self._list_found: list[StringValue] = []
+        self._max_count = 0
 
-    def find(self, value: str) -> list[StringValue]:
-        """Every string value equal to `value`; an empty list when the body is not UTF-8 JSON or nests too deep."""
+    def find(self, value: str, max_count: int) -> list[StringValue]:
+        """The string values equal to `value`, in body order, at most `max_count` of them; an empty list when the body
+        is not UTF-8 JSON or nests too deep before the walk ends."""
         self._value = value
         self._list_found = []
+        self._max_count = max_count
         try:
             self._text = self._body.decode()
             self._walk_value(0, "", 0)
+        except _EnoughFound:
+            pass
         except (ValueError, IndexError, RecursionError):
             return []
         return self._list_found
@@ -75,6 +85,8 @@ class BodyLocator:
             value, end = json.decoder.scanstring(self._text, index + 1)
             if value == self._value:
                 self._list_found.append(self._string_value(path, value, index, end))
+                if len(self._list_found) >= self._max_count:
+                    raise _EnoughFound
             return end
         _, end = self.DECODER.raw_decode(self._text, index)
         return end

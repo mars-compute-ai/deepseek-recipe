@@ -75,7 +75,7 @@ def test_the_vendor_column_of_its_own_body(backend) -> None:
     """The vendor's own body (model deepseek-flash) put the error at column 198."""
     map_body = {"model": "deepseek-flash", "messages": [{"role": "user", "content": QUESTION}], "max_tokens": 4096,
                 "stream": False, "thinking": {"type": "auto"}}
-    [found] = BodyLocator(json.dumps(map_body).encode()).find("auto")
+    [found] = BodyLocator(json.dumps(map_body).encode()).find("auto", 9)
     assert (found.path, found.line, found.column) == ("thinking.type", 1, 198)
 
 
@@ -89,11 +89,11 @@ def test_an_unknown_value_also_in_the_text_is_found_at_its_field(backend) -> Non
 
 def test_body_locator_paths_and_positions() -> None:
     body = '{\n  "a": [1, {"b": "x"}],\n  "c": "y\\u00e9", "d": null\n}'.encode()
-    [found_x] = BodyLocator(body).find("x")
+    [found_x] = BodyLocator(body).find("x", 9)
     assert (found_x.path, found_x.line, found_x.column) == ("a[1].b", 2, len('  "a": [1, {"b": "x"'))
-    [found_y] = BodyLocator(body).find("yé")
+    [found_y] = BodyLocator(body).find("yé", 9)
     assert (found_y.path, found_y.line, found_y.column) == ("c", 3, len('  "c": "y\\u00e9"'))
-    assert BodyLocator(b"{not json").find("x") == []
+    assert BodyLocator(b"{not json").find("x", 9) == []
 
 
 @pytest.mark.parametrize(
@@ -173,11 +173,24 @@ def test_a_large_body_is_located_in_linear_time(backend) -> None:
     body = json.dumps(map_body).encode()
     assert len(body) > 1_200_000
     start = time.perf_counter()
-    found = BodyLocator(body).find("zzz")
+    found = BodyLocator(body).find("zzz", 9)
     assert time.perf_counter() - start < 2.0
     assert [(item.path, item.column) for item in found] == [("thinking.type", body.index(b'"zzz"') + len(b'"zzz"'))]
     response = post_raw(backend, "chat_completions", body)
     assert response.status_code == 422, response.text
+
+
+def test_a_body_full_of_matches_is_refused_in_linear_time(backend) -> None:
+    """50 000 occurrences of the unknown value: the walk stops at 9, past the cap of 8, and the recipe's 400 stands
+    at once instead of a position computed from the start for every match."""
+    map_body = {"model": MODEL, "messages": [{"role": "user", "content": ["auto"] * 50000}],
+                "thinking": {"type": "auto"}}
+    body = json.dumps(map_body).encode()
+    start = time.perf_counter()
+    assert len(BodyLocator(body).find("auto", 9)) == 9
+    response = post_raw(backend, "chat_completions", body)
+    assert time.perf_counter() - start < 2.0
+    assert response.status_code == 400, response.text
 
 
 def test_too_many_candidates_keep_the_400(backend) -> None:
