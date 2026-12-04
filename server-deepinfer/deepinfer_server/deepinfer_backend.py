@@ -58,7 +58,7 @@ class WarmupReport:
         list_prefill_lengths: the prompt lengths prefilled on every prompt rank
         decode_batch: the requests per decode rank of the decode wave
         seconds: how long the warm-up took, None until it ends
-        detail: why it failed, empty otherwise
+        detail: why it failed, or under P/D why images were turned off; empty otherwise
     """
 
     state: str
@@ -300,7 +300,8 @@ class DeepInferBackend(InferenceBackend):
         Under P/D, also every completion rank's engine must have reported that it takes image token ids. A completion
         engine rebuilds a handed-off request from its prompt token ids, and one without that support dropped a vision
         prompt and failed its rank, stalling its EP group (8xB300 3P+5D, 2 December 2026; fixed in DeepInfer 59c22ea).
-        Until the ranks report, P/D serves no images; requests get 503 then anyway.
+        Until the ranks report, P/D serves no images; the service answers an image request 503 then, as every request.
+        A failed image warm-up under P/D turns images off.
         """
         if not self._is_serving_images:
             return False
@@ -592,13 +593,24 @@ class DeepInferBackend(InferenceBackend):
         try:
             asyncio.run(self._warm_up_phases())
         except BackendError as error:
-            self._warmup_report.detail = str(error)
+            self._add_warmup_detail(str(error))
+            self._warmup_report.state = "failed"
+        except Exception as error:
+            # any other failure still ends the warm-up with its reason: otherwise the report stays "running" and
+            # /health answers 503 for good, saying nothing
+            logger.exception("the warm-up failed")
+            self._add_warmup_detail(f"{type(error).__name__}: {error}")
             self._warmup_report.state = "failed"
         else:
             self._warmup_report.state = "done"
         finally:
             self._warmup_report.seconds = round(time.monotonic() - start_time, 1)
             logger.info(json.dumps({"warmup": "end", **self._warmup_report.to_dict()}))
+
+    def _add_warmup_detail(self, text: str) -> None:
+        """Add to the warm-up report's detail, keeping what an earlier phase put there."""
+        detail = self._warmup_report.detail
+        self._warmup_report.detail = f"{detail}; {text}" if detail else text
 
     async def _warm_up_phases(self) -> None:
         """Prefill every bucket length on every prompt rank, decode one staggered wave of decode_batch requests per rank, then save and hit one prefix per rank."""
@@ -629,13 +641,34 @@ class DeepInferBackend(InferenceBackend):
         )
         if self.serves_images():
             phase_start = time.monotonic()
+            error = None
             for side in self.WARMUP_IMAGE_SIDES:
-                await asyncio.gather(*(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)))
-            logging.getLogger(self.LOGGER_NAME).info(
-                json.dumps(
-                    {"warmup": "image", "sides": list(self.WARMUP_IMAGE_SIDES), "seconds": round(time.monotonic() - phase_start, 2)}
+                # every prompt rank's request runs to its end, so none is left running into the next phase
+                list_results = await asyncio.gather(
+                    *(self._drain_image_warmup(rng, side) for _ in range(num_prompt_ranks)), return_exceptions=True
                 )
-            )
+                error = next((result for result in list_results if isinstance(result, Exception)), None)
+                if error is not None:
+                    break
+            if error is not None and not self._is_pd:
+                raise error
+            if isinstance(error, BackendError):
+                # under P/D the image requests go through a handoff: one the engine fails here would fail every image
+                # request, so images are turned off and the warm-up goes on, the prefix cache's phase included
+                self._is_completion_taking_images = False
+                self._add_warmup_detail(f"images turned off: the image warm-up failed under P/D: {error}")
+                logging.getLogger(self.LOGGER_NAME).warning(json.dumps({"warmup": "image", "failed": str(error), "images": "off"}))
+            elif error is not None:
+                # another failure is the warm-up's own (a missing PIL, say), not the engine's: images stay on, the
+                # warm-up goes on, and the report says what happened
+                self._add_warmup_detail(f"the image warm-up failed under P/D: {type(error).__name__}: {error}")
+                logging.getLogger(self.LOGGER_NAME).warning(json.dumps({"warmup": "image", "failed": f"{type(error).__name__}: {error}"}))
+            else:
+                logging.getLogger(self.LOGGER_NAME).info(
+                    json.dumps(
+                        {"warmup": "image", "sides": list(self.WARMUP_IMAGE_SIDES), "seconds": round(time.monotonic() - phase_start, 2)}
+                    )
+                )
         if os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1":
             phase_start = time.monotonic()
             list_hit_seconds = await asyncio.gather(*(self._warm_up_prefix_cache(rng) for _ in range(num_ranks)))
@@ -817,13 +850,15 @@ class DeepInferBackend(InferenceBackend):
                 continue
             if isinstance(message, RankStatus):
                 if message.state == EngineRank.STATE_READY:
-                    self._set_ready_ranks.add((message.pd_role, message.dp_rank))
+                    # what the rank serves first, then the rank: a request that sees the last rank ready, which makes
+                    # the engine up, then also sees whether images are served, rather than a moment of 400s
                     if self._min_top_logprobs is None or message.max_top_logprobs < self._min_top_logprobs:
                         self._min_top_logprobs = message.max_top_logprobs
                     if message.pd_role == EngineRank.ROLE_COMPLETION:
                         self._is_completion_taking_images = (
                             self._is_completion_taking_images is not False and message.accepts_image_tokens
                         )
+                    self._set_ready_ranks.add((message.pd_role, message.dp_rank))
                 else:
                     self._fail_in_flight(f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}")
                 if len(self._set_ready_ranks) == self._num_ranks:

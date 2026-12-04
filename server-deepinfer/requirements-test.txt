@@ -1,0 +1,5 @@
+# The test suite's own imports, beside requirements.txt; the grammar test runs only where xgrammar and transformers are
+-r requirements.txt
+pytest>=8
+httpx>=0.27
+# optional: xgrammar, transformers (tests/test_vendor_parity.py's grammar test is skipped without them)

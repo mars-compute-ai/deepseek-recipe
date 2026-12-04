@@ -38,6 +38,10 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   (DeepInfer 59c22ea). #17 had refused every image request under P/D with a 400. A handoff the completion engine
   still rejects ends that request alone with an error, with a DeepInfer that reports rejections (`take_rejected`),
   instead of failing the rank. (#25)
+- **A failed image warm-up under P/D turns images off**, with the reason in the warm-up report, and the warm-up goes
+  on. Image requests then get a 400 instead of failing one by one. A warm-up that fails with any error now ends
+  `failed` with its reason; before, an error other than the backend's left it `running` and `/health` at 503 for
+  good. (#27)
 
 ### Added
 
