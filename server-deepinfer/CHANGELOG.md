@@ -64,6 +64,11 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Fixed
 
+- **A stop sequence ends a stream as a stop.** When a stop sequence matched before the last token of an engine step,
+  the step's later tokens were still pushed to the stream processor, which had finished: a Chat stream with `stop`
+  ended with an error chunk after its text, and a Messages stream with `stop_sequences` with an `error` event.
+  Non-streaming bodies were not affected.
+
 - **Images are served under P/D again**, when every completion rank's engine reports that it takes image token ids
   (DeepInfer 59c22ea). #17 had refused every image request under P/D with a 400. A handoff the completion engine
   still rejects ends that request alone with an error, with a DeepInfer that reports rejections (`take_rejected`),

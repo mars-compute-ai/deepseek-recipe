@@ -1141,6 +1141,10 @@ class Service:
             return processor.push(chunk)
         list_outputs = []
         for token_id in list_token_ids:
+            if processor.finished:
+                # a stop sequence ended the answer inside this step: the step's later tokens are not the answer's,
+                # and the processor takes no more (pushing raises "stream processor has finished")
+                break
             list_outputs.extend(processor.push(InferenceChunk.tokens([token_id])))
         return list_outputs
 
