@@ -136,8 +136,12 @@ class BodyErrors:
         input) is a map that keeps the last value; neither counts. Where serde reads the object whole (a message, a
         field of several forms, Responses `input`), the fault is reported as any other there.
         """
+        if len(body_sent) > self.MAX_SEARCH_BYTES:
+            return None
         try:
-            root = json.loads(body_sent)
+            # serde stops at the duplicate, so a key given twice above it holds its first value, the one the walk
+            # goes through: the tree it probes keeps first values, where json.loads keeps last ones
+            root = json.loads(body_sent, object_pairs_hook=self.first_values)
         except (ValueError, RecursionError):
             return None
         baseline = self._outcome(root)
@@ -164,6 +168,14 @@ class BodyErrors:
             return self._data_error(self._path_text(region[:1]), text, locator, locator.after_field(end_field))
         except (ValueError, IndexError, KeyError):
             return None
+
+    @staticmethod
+    def first_values(list_pairs: list) -> dict:
+        """An object with the first value of each key."""
+        map_object: dict = {}
+        for key, value in list_pairs:
+            map_object.setdefault(key, value)
+        return map_object
 
     # the objects DeepSeek's API was seen to refuse a duplicate field in (1b02675b's probe of 25 bodies, review of
     # #28): their shapes, an int standing for any array index. Elsewhere it serves the body, through a value serde
@@ -196,7 +208,11 @@ class BodyErrors:
             return False
         self._num_parses += 1
         variant = copy.deepcopy(root)
-        holder = self._value(variant, list_path)
+        try:
+            holder = self._value(variant, list_path)
+        except (KeyError, IndexError, TypeError):
+            # inside the later copy of a key given twice where it is not counted, which the first-value tree lacks
+            return False
         if not isinstance(holder, dict):
             return False
         holder[key] = [[[]]]

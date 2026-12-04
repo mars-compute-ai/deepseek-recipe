@@ -31,7 +31,9 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   refuse one: the body, `thinking`, `stream_options`, a tool's `function`, a Chat message and its tool calls, a
   Messages message, `metadata` and Responses `reasoning`. It was read with its last value. Elsewhere (content and
   system blocks, Responses input items, Chat's `tool_choice` object, schemas, `logit_bias`, a tool call's input) and
-  for a key the request type does not know, the body is served, as at the vendor. (#28)
+  for a key the request type does not know, the body is served, as at the vendor. Inside a key given twice with
+  two shapes, the duplicate of the first copy is the error, as serde stops there; a body over 1 MiB is not searched.
+  (#28)
 - **Chat `logit_bias` given an array is ignored**, as DeepSeek's API ignores it: 200, where it was a 400. (#26)
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the

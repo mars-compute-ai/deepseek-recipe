@@ -545,6 +545,9 @@ class Service:
                 duplicate_error = ServiceError(
                     answer.message, answer.status, "invalid_request_error", code="invalid_request_error"
                 )
+                # serde stops at the duplicate, having read the first copy of each key above it: a fault the recipe
+                # finds in a later copy is never reached, so it reads the first copies, as the walk placed them
+                body = json.dumps(json.loads(body_sent, object_pairs_hook=BodyErrors.first_values)).encode()
         body = self._recipe_body(protocol, body)
         list_reminder_messages = self._reminder_messages(protocol, body)
         map_reminder_contents: dict[str, str] = {}

@@ -699,3 +699,39 @@ def test_a_duplicate_key_gets_the_vendors_answer(case: dict) -> None:
     assert response.status_code == case["status"], response.text
     if case["message"] is not None:
         assert response.json()["error"]["message"] == case["message"]
+
+
+@pytest.mark.parametrize(
+    ("protocol", "body", "message"),
+    [
+        ("chat", '{"model":"M","messages":[{"role":"user","content":"a","content":"b"}],"messages":{}}',
+         "messages[0]: duplicate field `content` at line 1 column 95"),
+        ("chat", '{"model":"M","messages":[{"role":"user","content":"a","content":"b"}],"messages":5}',
+         "messages[0]: duplicate field `content` at line 1 column 95"),
+        ("chat", '{"model":"M","messages":[{"role":"user","content":"a"}],"thinking":{"type":"disabled","type":"enabled"},"thinking":5}',
+         "thinking: duplicate field `type` at line 1 column 118"),
+        ("messages", '{"model":"M","max_tokens":5,"messages":[{"role":"user","content":"a","content":"b"}],"messages":{}}',
+         "messages[0]: duplicate field `content` at line 1 column 104"),
+        ("messages", '{"model":"M","max_tokens":5,"messages":[{"role":"user","content":"a"}],"metadata":{"user_id":"a","user_id":"b"},"metadata":[]}',
+         "metadata: duplicate field `user_id` at line 1 column 132"),
+        ("responses", '{"model":"M","input":"a","reasoning":{"effort":"low","effort":"low"},"reasoning":7}',
+         "reasoning: duplicate field `effort` at line 1 column 87"),
+    ],
+)
+def test_a_key_given_twice_in_two_shapes_stops_at_the_first_copy(protocol: str, body: str, message: str) -> None:
+    """serde stops at the duplicate inside the first copy of a key given twice, whatever shape the later copy has: its
+    422, never the later copy's error or a 500 (f6a73b47's review of #28)."""
+    # the columns count the served model's name, as each body is sent
+    body = body.replace('"M"', json.dumps(MODEL))
+    response = post_raw(ThinkingBackend(), MAP_VENDOR_PROTOCOLS[protocol], body.encode())
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["message"] == f"Failed to deserialize the JSON body into the target type: {message}"
+
+
+def test_a_duplicate_in_a_body_over_the_search_cap_is_not_searched() -> None:
+    """Like a fault's search, a duplicate's stops at 1 MiB, so a large body is not walked key by key; it is read with
+    the last value of each key, as before."""
+    body = '{"model":%s,"messages":[%s{"role":"user","content":"a","content":"b"}]}' % (
+        json.dumps(MODEL), '{"role":"user","content":"x"},' * 40000)
+    assert len(body) > BodyErrors.MAX_SEARCH_BYTES
+    assert post_raw(ThinkingBackend(), MAP_VENDOR_PROTOCOLS["chat"], body.encode()).status_code == 200
