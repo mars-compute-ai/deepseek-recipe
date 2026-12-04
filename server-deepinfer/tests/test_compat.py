@@ -175,42 +175,27 @@ def test_messages_tool_constraint_wins_over_format(spy: SpyBackend) -> None:
 
 
 @pytest.mark.parametrize("thinking", [False, True], ids=["thinking_off", "thinking_on"])
-def test_schema_counts_alike_on_the_three_protocols(spy: SpyBackend, thinking: bool) -> None:
-    """The same request with the same JSON schema renders the same prompt on Chat, Responses and Messages: the schema
-    is in it and counted as input on all three (r4.2 acceptance: Messages read 32 input tokens where Chat read 166)."""
-    text = "Give one person as JSON."
-    format_chat = {"type": "json_schema", "json_schema": {"name": "output", "schema": SCHEMA}}
-    format_responses = {"type": "json_schema", "name": "output", "schema": SCHEMA}
-    map_chat_thinking = {"type": "enabled"} if thinking else {"type": "disabled"}
-    map_messages_thinking = {"type": "enabled", "budget_tokens": 1024} if thinking else {"type": "disabled"}
-    list_cases = [
-        ("chat_completions", {"messages": [{"role": "user", "content": text}], "max_tokens": 64,
-                              "thinking": map_chat_thinking, "response_format": format_chat}),
-        ("responses", {"input": text, "max_output_tokens": 64, "reasoning": {"effort": "high" if thinking else "none"},
-                       "text": {"format": format_responses}}),
-        ("messages", messages_body(messages=[{"role": "user", "content": text}], thinking=map_messages_thinking,
-                                   output_config={"format": {"type": "json_schema", "schema": SCHEMA}})),
-    ]
-    list_token_ids = []
-    for protocol, body in list_cases:
-        response = post(spy, protocol, body)
-        assert response.status_code == 200, (protocol, response.text)
-        list_token_ids.append(spy.list_requests[-1].list_token_ids)
-    assert list_token_ids[0] == list_token_ids[1] == list_token_ids[2]
-    # the schema is in the prompt, not only a decoding constraint
-    plain = post(spy, "messages", messages_body(messages=[{"role": "user", "content": text}], thinking=map_messages_thinking))
-    assert plain.status_code == 200
-    assert spy.list_requests[-1].prompt_tokens < len(list_token_ids[2])
-    usage = post(spy, "messages", list_cases[2][1]).json()["usage"]
-    assert usage["input_tokens"] == len(list_token_ids[2])
+def test_messages_schema_is_not_in_the_prompt(spy: SpyBackend, thinking: bool) -> None:
+    """A Messages `output_config.format` schema only constrains decoding, as on DeepSeek's own API: the prompt and
+    `input_tokens` are those of the same request without it (vendor comparison: 32 input tokens, not 166)."""
+    map_thinking = {"type": "enabled", "budget_tokens": 1024} if thinking else {"type": "disabled"}
+    plain = post(spy, "messages", messages_body(thinking=map_thinking))
+    assert plain.status_code == 200, plain.text
+    list_plain_token_ids = spy.list_requests[-1].list_token_ids
+    output_config = {"format": {"type": "json_schema", "schema": SCHEMA}}
+    response = post(spy, "messages", messages_body(thinking=map_thinking, output_config=output_config))
+    assert response.status_code == 200, response.text
+    assert spy.list_requests[-1].list_token_ids == list_plain_token_ids
+    assert spy.list_requests[-1].resolve_output_constraint() is not None
+    assert response.json()["usage"]["input_tokens"] == plain.json()["usage"]["input_tokens"]
 
 
-def test_messages_count_tokens_counts_the_schema(spy: SpyBackend) -> None:
+def test_messages_count_tokens_leaves_the_schema_out(spy: SpyBackend) -> None:
     body = messages_body(output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
     with_schema = make_client(spy).post("/v1/messages/count_tokens", json={"model": MODEL, **body})
     without = make_client(spy).post("/v1/messages/count_tokens", json={"model": MODEL, **messages_body()})
     assert with_schema.status_code == without.status_code == 200, with_schema.text
-    assert with_schema.json()["input_tokens"] > without.json()["input_tokens"]
+    assert with_schema.json()["input_tokens"] == without.json()["input_tokens"]
 
 
 def test_messages_format_reaches_deepinfer_sampling() -> None:

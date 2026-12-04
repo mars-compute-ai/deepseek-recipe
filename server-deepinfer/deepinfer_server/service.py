@@ -12,7 +12,6 @@ from anyio import CancelScope
 from deepseek_recipe import CalcResizeError
 from deepseek_recipe import ChatCompletionRequest
 from deepseek_recipe import ChatCompletionResponse
-from deepseek_recipe import Conversation
 from deepseek_recipe import ConversionError
 from deepseek_recipe import ConversionOptions
 from deepseek_recipe import DeepseekV41Encoding
@@ -39,6 +38,9 @@ from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import InferenceBackend
+from deepinfer_server.body_location import BodyLocator
+from deepinfer_server.body_location import StringValue
+from deepinfer_server.thinking_usage import ThinkingTokens
 
 
 @dataclass(frozen=True)
@@ -185,6 +187,7 @@ class ServiceError(Exception):
         error_type: the error type of the protocol's envelope
         param: the request parameter at fault, which the OpenAI envelope names
         detail: what only the access log records, such as the image fetcher's own error
+        code: the error code the OpenAI envelope carries, None for most errors
     """
 
     def __init__(
@@ -194,12 +197,14 @@ class ServiceError(Exception):
         error_type: str,
         param: str | None = None,
         detail: str | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.error_type = error_type
         self.param = param
         self.detail = detail
+        self.code = code
 
 
 class Service:
@@ -236,6 +241,7 @@ class Service:
     STATUS_UNAUTHORIZED = 401
     STATUS_INTERNAL = 500
     STATUS_BAD_REQUEST = 400
+    STATUS_UNPROCESSABLE = 422
     STATUS_UNAVAILABLE = 503
     SET_SERVER_IMAGE_ERRORS = {"Client", "TokenBudget"}
     IMAGE_UNSUPPORTED_MESSAGE = (
@@ -271,6 +277,11 @@ class Service:
     MEDIA_NOT_SERVED_MESSAGE = "Video and audio input are not supported by this model; send text and images only."
     # the content-part types of video and audio in Chat (video_url, input_audio), Responses (input_video, input_audio)
     # and Messages (video, audio), which the recipe's request types reject as unknown variants
+    # the recipe's rejection of a body that is JSON but does not fit the request type
+    RE_UNKNOWN_VARIANT = re.compile(r"^invalid request body: (unknown variant `(.*?)`, expected .*)$", re.DOTALL)
+    LOCATE_SENTINEL = "deepinfer-locate"
+    MAX_LOCATE_CANDIDATES = 8
+    BODY_DATA_ERROR_PREFIX = "Failed to deserialize the JSON body into the target type: "
     RE_MEDIA_NOT_SERVED = re.compile(r"unknown variant `(video_url|video|input_video|input_audio|audio|audio_url)`")
     IMAGES_NOT_SERVED_MESSAGE = "Image input is not supported by this deployment; send the request without images."
     LOGPROBS_NOT_SERVED_MESSAGE = "{param} is not supported by this deployment, which returns no token log probabilities."
@@ -512,13 +523,15 @@ class Service:
         What the backend cannot serve is refused here with a 400, before any image is fetched
         and before the response starts, rather than dropped or failed mid-stream.
         """
+        body_sent = body
+        body = self._recipe_body(protocol, body)
         try:
             protocol_request = protocol.request_type(body)
         except ValueError as error:
             if self.RE_MEDIA_NOT_SERVED.search(str(error)):
                 # a video or audio content part: the model reads text and images only
                 raise ServiceError(self.MEDIA_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error") from error
-            raise ServiceError(str(error), self.STATUS_BAD_REQUEST, "invalid_request_error") from error
+            raise self._body_error(protocol, str(error), body_sent) from error
         model = protocol_request.model
         map_body = self._fields_checked_here(protocol, body)
         converted = protocol_request.convert(
@@ -526,7 +539,6 @@ class Service:
         )
         options = converted.inference_options
         output_constraint = self._messages_output_constraint(protocol, map_body, model)
-        prompt_conversation = self._messages_prompt_conversation(converted.conversation, map_body, output_constraint)
         if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
             param = "logprobs" if options.top_logprobs is None else "top_logprobs"
             raise ServiceError(
@@ -535,10 +547,10 @@ class Service:
                 "invalid_request_error",
                 param=param,
             )
-        rendered = self._encoding.render_conversation(prompt_conversation)
+        rendered = self._encoding.render_conversation(converted.conversation)
         if rendered.image_sources and not self._backend.serves_images():
             raise ServiceError(self.IMAGES_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
-        list_token_ids = self._encoding.encode(prompt_conversation)
+        list_token_ids = self._encoding.encode(converted.conversation)
         list_images = []
         image_token_adjustment = 0
         if rendered.image_sources:
@@ -586,6 +598,8 @@ class Service:
         response_id = uuid.uuid4().hex
         model = prepared.model or self._config.served_model_name
         is_stream = prepared.conversation_request.stream
+        is_counting_thinking = protocol.is_anthropic and prepared.conversation_request.conversation.thinking_mode
+        thinking_tokens = ThinkingTokens(self._tokenizer) if is_counting_thinking else None
         generator = protocol.request_type.chunk_generator(prepared.conversation_request, response_id, model)
         processor = StreamProcessor(generator, prepared.conversation_request.parsing_options, self._tokenizer)
         response = None if is_stream else protocol.response_type(response_id, model, int(time.time()), 0, 0)
@@ -604,7 +618,8 @@ class Service:
                     for output in list_outputs:
                         event = protocol.response_type.sse_event_name(output)
                         prefix = f"event: {event}\n" if event is not None else ""
-                        list_frames.append(f"{prefix}data: {output.to_json()}\n\n")
+                        data = output.to_json() if thinking_tokens is None else thinking_tokens.event(output.to_json())
+                        list_frames.append(f"{prefix}data: {data}\n\n")
                     if list_frames:
                         yield "".join(list_frames)
                 else:
@@ -615,11 +630,87 @@ class Service:
                 if done is not None:
                     yield f"data: {done}\n\n"
             else:
-                yield response.to_json()
+                yield response.to_json() if thinking_tokens is None else thinking_tokens.body(response.to_json())
         finally:
             with CancelScope(shield=True):
                 await inference.aclose()
             processor.close()
+
+    @staticmethod
+    def _developer_as_system(body: bytes) -> bytes:
+        """The Chat body with each `developer` message made a `system` message, as DeepSeek's API reads it.
+
+        The recipe's Chat request knows no developer role and rejects it; its Responses request already reads a
+        developer message as a system one. A body without such a message, or that is not JSON, passes unchanged.
+        """
+        if b'"developer"' not in body:
+            return body
+        try:
+            map_body = json.loads(body)
+        except (ValueError, RecursionError):
+            return body
+        list_messages = map_body.get("messages") if isinstance(map_body, dict) else None
+        if not isinstance(list_messages, list):
+            return body
+        is_changed = False
+        for message in list_messages:
+            if isinstance(message, dict) and message.get("role") == "developer":
+                message["role"] = "system"
+                is_changed = True
+        # ASCII escapes keep a lone surrogate escaped, for the recipe to refuse as it would the original body
+        return json.dumps(map_body).encode() if is_changed else body
+
+    def _recipe_body(self, protocol: Protocol, body: bytes) -> bytes:
+        """The body as the recipe reads it: on Chat, with developer messages made system messages."""
+        return self._developer_as_system(body) if protocol.name == "chat_completions" else body
+
+    def _body_error(self, protocol: Protocol, message: str, body: bytes) -> ServiceError:
+        """The rejection of a body the recipe could not read into its request type.
+
+        DeepSeek's API answers a value its request type does not know, such as `thinking.type` "auto", with a 422
+        whose message names the value's path and the position just after it in the body the client sent, as
+        serde_path_to_error and serde_json print them. The recipe's error has neither, so the value is found in that
+        body. When it occurs more than once (`tool_choice` "auto" beside `thinking.type` "auto"), the occurrence at
+        fault is the one that, replaced by another unknown value, draws the same error naming that value. When no
+        single occurrence is found, or the error is of another kind, the request keeps the recipe's 400.
+
+        This holds for every unknown variant the recipe reports, not only `thinking.type`: serde does the same for any
+        field. The path is that of the JSON value, which matches serde_path_to_error for a plain field such as
+        `thinking.type`; inside an internally tagged enum (a content part's or `tool_choice`'s `type`) no vendor sample
+        has confirmed it yet.
+        """
+        match = self.RE_UNKNOWN_VARIANT.match(message)
+        found = None if match is None else self._value_at_fault(protocol, message, match.group(2), body)
+        if found is None:
+            return ServiceError(message, self.STATUS_BAD_REQUEST, "invalid_request_error")
+        path = "" if found.path == "." else f"{found.path}: "
+        return ServiceError(
+            f"{self.BODY_DATA_ERROR_PREFIX}{path}{match.group(1)} at line {found.line} column {found.column}",
+            self.STATUS_UNPROCESSABLE,
+            "invalid_request_error",
+            code="invalid_request_error",
+        )
+
+    def _value_at_fault(self, protocol: Protocol, message: str, value: str, body: bytes) -> StringValue | None:
+        """The one occurrence of the unknown `value` in `body` that the recipe's error is about, or None."""
+        locator = BodyLocator(body)
+        # one more than the cap tells a body past it, without walking for every match
+        list_found = locator.find(value, self.MAX_LOCATE_CANDIDATES + 1)
+        if len(list_found) <= 1:
+            return list_found[0] if list_found else None
+        if len(list_found) > self.MAX_LOCATE_CANDIDATES:
+            # one parse per candidate, on a request already refused: past the cap the recipe's 400 stands
+            return None
+        # the occurrence at fault is the one that, made another unknown value, is refused with the same message
+        expected = message.replace(f"unknown variant `{value}`", f"unknown variant `{self.LOCATE_SENTINEL}`", 1)
+        list_at_fault = []
+        for found in list_found:
+            try:
+                protocol.request_type(self._recipe_body(protocol, locator.replace(found, self.LOCATE_SENTINEL)))
+            except ValueError as error:
+                if str(error) == expected:
+                    list_at_fault.append(found)
+        return list_at_fault[0] if len(list_at_fault) == 1 else None
 
     def _fields_checked_here(self, protocol: Protocol, body: bytes) -> dict:
         """Check the request fields the recipe's conversion lets through, and return the body when one is present.
@@ -628,8 +719,8 @@ class Service:
           all three. A backend that applies them gets them (`_sampling_adjustments`); otherwise a non-empty
           `logit_bias` and a non-zero penalty are refused rather than ignored, as log probabilities are.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
-        - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it and
-          `_messages_prompt_conversation` renders it into the prompt, as Chat does.
+        - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it. The
+          schema deliberately stays out of the prompt: DeepSeek's API does not count it as input (32 tokens, not 166).
         The body is parsed only when it names one of these fields, so most requests pay nothing.
         """
         if protocol.name == "chat_completions":
@@ -725,32 +816,6 @@ class Service:
         }
         # a refused schema raises the recipe's ConversionError, which the caller answers in Anthropic's envelope
         return ChatCompletionRequest(map_chat).convert(self._options).inference_options.output_constraint
-
-    @staticmethod
-    def _messages_prompt_conversation(
-        conversation: Conversation,
-        map_body: dict,
-        output_constraint: OutputConstraint | None,
-    ) -> Conversation:
-        """The conversation to render, with a Messages `output_config.format` schema in it as Chat puts its own.
-
-        A Chat `json_schema` response format is both decoded under and rendered into the first system message, so
-        the model reads the schema it must follow and the schema's tokens count as input. The recipe's Messages
-        conversion leaves `output_config.format` out of the conversation, so without this the schema was only a
-        decoding constraint: the same request read 32 input tokens on Messages and 166 on Chat (r4.2 acceptance).
-        The schema is rendered as the client sent it, as Chat renders `json_schema.schema` before normalization.
-        """
-        if output_constraint is None:
-            return conversation
-        schema = map_body["output_config"]["format"].get("schema")
-        return Conversation(
-            conversation.messages,
-            thinking_mode=conversation.thinking_mode,
-            tools=conversation.tools,
-            tool_choice=conversation.tool_choice,
-            reasoning_effort=conversation.reasoning_effort,
-            response_schema=schema,
-        )
 
     @staticmethod
     def _push(processor: StreamProcessor, chunk: InferenceChunk, is_stream: bool) -> list:
@@ -890,7 +955,7 @@ class Service:
         if protocol.is_anthropic:
             content = {"type": "error", "error": {"type": error.error_type, "message": str(error)}}
         else:
-            content = {"error": {"message": str(error), "type": error.error_type, "param": error.param, "code": None}}
+            content = {"error": {"message": str(error), "type": error.error_type, "param": error.param, "code": error.code}}
         return JSONResponse(content, status_code=error.status_code)
 
     def _with_request_id(
