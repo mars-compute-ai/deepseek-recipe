@@ -570,6 +570,9 @@ class Service:
             )
         rendered = self._encoding.render_conversation(converted.conversation)
         if rendered.image_sources and not self._backend.serves_images():
+            if not self._backend.is_ready():
+                # under P/D whether images are served is known once the completion ranks report; until then, as text
+                raise ServiceError("the model is starting", self.STATUS_UNAVAILABLE, "overloaded_error")
             raise ServiceError(self.IMAGES_NOT_SERVED_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
         list_token_ids = self._encoding.encode(converted.conversation)
         list_images = []

@@ -512,6 +512,7 @@ def test_completion_rank_marks_admitted_tokens_and_reads_log_probabilities_it_wa
 
 ADDED_DIR_ENV = "DEEPINFER_TEST_ADDED_DIR"
 PD_IMAGES_ENV = "STAND_IN_PD_IMAGES"
+PD_REJECT_ENV = "STAND_IN_PD_REJECT"
 ORDER_ENV = "DEEPINFER_TEST_HANDOFF_ORDER"
 FAIL_TOKEN_ENV = "DEEPINFER_TEST_FAIL_TOKEN"
 MAX_TOP_LOGPROBS_ENV = "DEEPINFER_TEST_MAX_TOP_LOGPROBS"
@@ -614,6 +615,10 @@ def stand_in_pd_rank(config: RankConfig, dp_rank: int, inbox, outbox) -> None:
         try:
             request_id, max_tokens, prompt_len = handoffs.get_nowait()
         except queue.Empty:
+            continue
+        if os.environ.get(PD_REJECT_ENV) == "1":
+            # as the completion rank does for a handoff its engine rejects (take_rejected)
+            outbox.put([TokenEvent(request_id, None, True, EngineRank.FINISH_ADD_REFUSED, prompt_len, detail="rejected")])
             continue
         num_tokens = min(max_tokens, len(ANSWER_IDS))
         top_logprobs = 2 if request_id in set_logprobs else None
@@ -800,6 +805,55 @@ def test_pd_serves_images_when_the_completion_engine_takes_them(stand_in_pd_imag
     (cand3b, 2P+6D: PDF 2.12 31/31)."""
     assert stand_in_pd_images.serves_images()
     check_images_reach_the_engine(stand_in_pd_images, tmp_path)
+
+
+def test_an_image_before_the_ranks_report_is_a_503(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under P/D, until the completion ranks report whether they take image token ids, images are not yet served; the
+    request gets the 503 every request gets while the model starts, not the 400 of a deployment without images."""
+    backend = DeepInferBackend(
+        RankConfig(
+            deepinfer_root="/nonexistent",
+            model_path="/nonexistent",
+            dp_size=1,
+            max_model_len=CONTEXT_LIMIT,
+            max_num_seqs=4,
+            max_num_batched_tokens=512,
+            gpu_memory_utilization=0.5,
+        ),
+        eos_token_id=EOS_TOKEN_ID,
+        list_thinking_end_ids=[2],
+        is_pd=True,
+        is_serving_images=True,
+    )
+    assert not backend.is_ready() and not backend.serves_images()
+    content = [{"type": "text", "text": "What?"}, {"type": "image_url", "image_url": {"url": data_url(64, 64)}}]
+    response = make_client(backend).post("/v1/chat/completions", json={**CHAT_BASE, "messages": [{"role": "user", "content": content}]})
+    assert response.status_code == 503, response.text
+    assert make_client(backend).post("/v1/chat/completions", json=CHAT_BASE).status_code == 503
+
+
+@pytest.mark.parametrize("is_stream", [False, True], ids=["body", "stream"])
+def test_a_rejected_handoff_ends_its_response_without_tokens(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, is_stream: bool) -> None:
+    """What a client sees when the completion rank rejects the handoff: the 200 and its headers have already gone out,
+    no token was sent (under P/D the first token the client sees is the completion rank's admission), and the body
+    ends without a final chunk or a complete JSON body. The next request is served."""
+    monkeypatch.setenv(ADDED_DIR_ENV, str(tmp_path))
+    monkeypatch.setenv(ORDER_ENV, "logprobs_first")
+    monkeypatch.setenv(PD_REJECT_ENV, "1")
+    backend = start_backend(monkeypatch, stand_in_pd_rank, is_pd=True)
+    try:
+        client = make_client(backend)
+        try:
+            response = client.post("/v1/chat/completions", json={**CHAT_BASE, "stream": is_stream})
+        except BackendError as error:
+            # the TestClient re-raises what ends the response; a real client sees the connection close
+            assert "ADD_REFUSED" in str(error)
+        else:
+            assert response.status_code == 200
+            assert '"content"' not in response.text and "[DONE]" not in response.text
+    finally:
+        for process in backend._list_processes:
+            process.kill()
 
 
 def test_pd_refuses_images_before_any_fetch(stand_in_pd: DeepInferBackend, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
