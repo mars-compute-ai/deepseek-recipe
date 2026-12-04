@@ -816,7 +816,8 @@ class Service:
         """The Responses body without its `"type": "message"` items of an unknown role.
 
         DeepSeek's API drops such an item without an error (third probe: `latest_reminder` or `narrator`, typed, gives
-        the token count of the request without it), while an untyped item of an unknown role is a 422.
+        the token count of the request without it; fourth probe: a role of 1 too), while an untyped item of an unknown
+        role is a 422.
         """
         if b'"message"' not in body:
             return body
@@ -829,8 +830,8 @@ class Service:
             return body
         list_kept = [
             item for item in list_input
-            if not (isinstance(item, dict) and item.get("type") == "message" and isinstance(item.get("role"), str)
-                    and item["role"] not in cls.SET_RESPONSES_ROLES)
+            if not (isinstance(item, dict) and item.get("type") == "message"
+                    and not (isinstance(item.get("role"), str) and item["role"] in cls.SET_RESPONSES_ROLES))
         ]
         if len(list_kept) == len(list_input):
             return body

@@ -151,7 +151,10 @@ class LatestReminders:
         type: the bytes read before the value."""
         message = f"{self.BODY_ERROR_PREFIX}messages[{index}].content: invalid type: {self._serde_type(content)}, expected a string"
         try:
-            line, column = BodyLocator(body).value_start(["messages", index, "content"])
+            locator = BodyLocator(body)
+            start, end = locator.span(["messages", index, "content"])
+            # serde reports a map or a sequence before reading it, a scalar after (fourth probe: 3g, 4c)
+            line, column = locator.line_column(start if isinstance(content, (dict, list)) else end)
         except (ValueError, IndexError):
             # a body the walk reads otherwise than json.loads did, such as one with a key given twice: no position
             return ReminderError(message, is_body_error=True)

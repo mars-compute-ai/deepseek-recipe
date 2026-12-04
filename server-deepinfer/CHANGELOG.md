@@ -62,7 +62,9 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   - The first message at fault is reported, a reminder's fields before its placement, and a tool call's pairing
     before either.
   - Responses takes no reminder, as the vendor's: an untyped item of an unknown role is a 422 at `input`, and a typed
-    `message` item of an unknown role is dropped. (#26)
+    `message` item of an unknown role (any role that is not one of its four names, a number included) is dropped.
+    A request left with no input item gets 400 `Input items array must not be empty`, where the vendor serves an
+    empty prompt. (#26)
 
 - **A named or required `tool_choice` in thinking mode** (Chat, Responses; Messages `{"type": "tool"}`) is served:
   the model thinks, then must call an allowed tool, as on DeepSeek's API. It was refused with a 400 "Thinking mode does
