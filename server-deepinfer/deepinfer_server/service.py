@@ -183,6 +183,85 @@ class PreparedRequest:
     generation: GenerationRequest
 
 
+_CLIENT_GONE = object()
+"""What `_first_item` returns when the client disconnected before the headers."""
+
+
+@dataclass(frozen=True)
+class _PumpFailure:
+    """The error a protocol body failed with, queued in place of its next frame."""
+
+    error: BaseException
+
+
+class _Relay:
+    """A protocol body moved into a queue by a task of its own: frames, then a `_PumpFailure` if it fails, then None."""
+
+    def __init__(self, source: AsyncIterator[str]) -> None:
+        self.source = source
+        self.queue: asyncio.Queue = asyncio.Queue()
+        self.pump = asyncio.create_task(self._pump())
+
+    async def _pump(self) -> None:
+        try:
+            async for frame in self.source:
+                await self.queue.put(frame)
+        except Exception as error:
+            await self.queue.put(_PumpFailure(error))
+        finally:
+            await self.queue.put(None)
+
+    async def close(self) -> None:
+        """Stop the pump and close the body, which ends the backend's request."""
+        with CancelScope(shield=True):
+            if not self.pump.done():
+                self.pump.cancel()
+            await asyncio.gather(self.pump, return_exceptions=True)
+            await self.source.aclose()
+
+
+class _ResponsesTracker:
+    """What a Responses stream has sent so far, for the `response.failed` that ends it: the response object of its last
+    `response.created` or `response.in_progress`, and its last sequence number."""
+
+    RE_SEQUENCE = re.compile(r'"sequence_number":(\d+)')
+
+    def __init__(self) -> None:
+        self._response: dict | None = None
+        self._sequence = -1
+
+    def read(self, list_frames: list[str]) -> None:
+        for frame in list_frames:
+            for match in self.RE_SEQUENCE.finditer(frame):
+                self._sequence = max(self._sequence, int(match.group(1)))
+            if '"response":{' not in frame:
+                continue
+            for event in frame.split("\n\n"):
+                data = event.partition("data: ")[2]
+                if '"type":"response.created"' in data or '"type":"response.in_progress"' in data:
+                    try:
+                        self._response = json.loads(data)["response"]
+                    except (ValueError, KeyError):
+                        continue
+
+    def next_sequence(self) -> int:
+        self._sequence += 1
+        return self._sequence
+
+    def failed_response(self, message: str, model: str) -> dict:
+        """The response object, failed with `message`; a minimal one when none was sent yet."""
+        map_response = dict(self._response) if self._response is not None else {
+            "id": uuid.uuid4().hex,
+            "object": "response",
+            "created_at": int(time.time()),
+            "model": model,
+            "output": [],
+        }
+        map_response["status"] = "failed"
+        map_response["error"] = {"code": "server_error", "message": message}
+        return map_response
+
+
 class ServiceError(Exception):
     """A request failure the service answers with an HTTP status of its own choice.
 
@@ -247,6 +326,13 @@ class Service:
     STATUS_BAD_REQUEST = 400
     STATUS_UNPROCESSABLE = 422
     STATUS_UNAVAILABLE = 503
+    ENGINE_STARTING_MESSAGE = "the model is starting"
+    ENGINE_FAILED_MESSAGE = "the engine failed while serving the request"
+    # a BackendError's words for an engine that cannot take requests yet; every refusal of one request (ADD_REFUSED:
+    # sampling limits, a token id out of range, a handoff the completion rank rejects for the same) is deterministic,
+    # so it is a failure, not something a retry gets past
+    LIST_RETRYABLE_MARKERS = ["the engine is starting"]
+    DISCONNECT_POLL_SECONDS = 0.25
     SET_SERVER_IMAGE_ERRORS = {"Client", "TokenBudget"}
     IMAGE_UNSUPPORTED_MESSAGE = (
         "You have uploaded an unsupported image. Please make sure your image is valid and has one of the "
@@ -519,7 +605,26 @@ class Service:
         else:
             keepalive = self.KEEPALIVE_JSON
             media_type = "application/json"
-        body_iter = self._relay_body(prepared, map_log, start_time, keepalive)
+        relay = _Relay(self._protocol_body(prepared))
+        # the headers wait for the first frame, which a stream sends once the engine has taken the request (the role
+        # chunk, message_start, response.created, during the prefill, as DeepSeek's API does), or until a keep-alive is
+        # due: a request the engine refuses or fails before either gets its own status instead of a 200 with an empty
+        # body
+        try:
+            first = await self._first_item(relay, request, keepalive)
+        except BaseException:
+            await relay.close()
+            raise
+        if first is _CLIENT_GONE:
+            await relay.close()
+            self._finish_log(map_log, start_time, 499, "disconnected before the headers", None)
+            return Response(status_code=499)
+        if isinstance(first, _PumpFailure):
+            await relay.close()
+            error = self._generation_error(first.error)
+            self._finish_log(map_log, start_time, error.status_code, "failed", None, error.detail or str(error))
+            return self._with_request_id(self._error_response(protocol, error), request_id)
+        body_iter = self._relay_body(prepared, relay, first, map_log, start_time, keepalive)
         return self._with_request_id(StreamingResponse(body_iter, media_type=media_type), request_id)
 
     def _prepare(
@@ -1042,64 +1147,106 @@ class Service:
     async def _relay_body(
         self,
         prepared: PreparedRequest,
+        relay: "_Relay",
+        first: "str | _PumpFailure | None",
         map_log: dict,
         start_time: float,
         keepalive: str,
     ) -> AsyncIterator[str]:
         """Relay the protocol's SSE frames or JSON body, with keep-alives while the backend is silent.
 
-        The response headers leave at once; a non-streaming body is preceded by
-        newlines, which JSON parsers skip, so idle proxies keep the connection.
+        The headers leave with `first`, the first frame or a keep-alive; a non-streaming body is preceded by newlines,
+        which JSON parsers skip, so idle proxies keep the connection. A failure after the headers ends the body with the
+        protocol's own error: a Chat error chunk and `[DONE]`, a Messages `error` event, a Responses `response.failed`,
+        or the error envelope as a non-streaming body.
         """
-        queue: asyncio.Queue[str | None] = asyncio.Queue()
-        source = self._protocol_body(prepared)
-        pump = asyncio.create_task(self._pump(source, queue))
         usage = None
         state = "disconnected"
+        tracker = _ResponsesTracker()
         try:
-            while True:
-                try:
-                    frame = await asyncio.wait_for(queue.get(), timeout=self._config.heartbeat_seconds)
-                except TimeoutError:
-                    yield keepalive
-                    continue
+            item = first
+            while item is not None:
                 # whatever the pump queued meanwhile leaves in the same write
-                list_frames = [frame]
-                while frame is not None and not queue.empty():
-                    frame = queue.get_nowait()
-                    list_frames.append(frame)
-                if frame is None:
-                    list_frames.pop()
+                list_items = [item]
+                while isinstance(list_items[-1], str) and not relay.queue.empty():
+                    list_items.append(relay.queue.get_nowait())
+                list_frames = [frame for frame in list_items if isinstance(frame, str)]
+                failure = next((entry for entry in list_items if isinstance(entry, _PumpFailure)), None)
                 text = "".join(list_frames)
                 if text:
                     usage = self._extract_usage_of_frames(list_frames) or usage
-                    yield text
-                if frame is None:
+                    tracker.read(list_frames)
+                if failure is not None:
+                    error = self._generation_error(failure.error)
+                    yield text + self._failure_body(prepared, error, tracker)
+                    state = f"failed after the headers: {error.detail or error}"
                     break
-            state = "completed"
-            await pump
+                if text:
+                    yield text
+                if list_items[-1] is None:
+                    state = "completed"
+                    break
+                try:
+                    item = await asyncio.wait_for(relay.queue.get(), timeout=self._config.heartbeat_seconds)
+                except TimeoutError:
+                    item = keepalive
         except Exception as error:
             state = f"error: {error}"
             raise
         finally:
-            with CancelScope(shield=True):
-                if not pump.done():
-                    pump.cancel()
-                    await asyncio.gather(pump, return_exceptions=True)
-                await source.aclose()
+            await relay.close()
             self._finish_log(map_log, start_time, 200, state, usage)
 
-    @staticmethod
-    async def _pump(
-        source: AsyncIterator[str],
-        queue: asyncio.Queue,
-    ) -> None:
-        """Move frames from the protocol body into the relay queue, then a None."""
+    async def _first_item(self, relay: "_Relay", request: Request, keepalive: str):
+        """The relay's first item, the keep-alive when none comes within the heartbeat, or `_CLIENT_GONE` when the
+        client disconnects first: the request is then ended at once, not when the headers would have left."""
+        get = asyncio.ensure_future(relay.queue.get())
+        watch = asyncio.ensure_future(self._wait_for_disconnect(request))
         try:
-            async for frame in source:
-                await queue.put(frame)
+            done, _ = await asyncio.wait({get, watch}, timeout=self._config.heartbeat_seconds, return_when=asyncio.FIRST_COMPLETED)
+            if get in done:
+                return get.result()
+            if watch in done:
+                return _CLIENT_GONE
+            return keepalive
         finally:
-            await queue.put(None)
+            for task in (get, watch):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(get, watch, return_exceptions=True)
+
+    async def _wait_for_disconnect(self, request: Request) -> None:
+        """Return once the client has gone; the body is already read, so only `http.disconnect` can arrive."""
+        while not await request.is_disconnected():
+            await asyncio.sleep(self.DISCONNECT_POLL_SECONDS)
+
+    def _generation_error(self, error: BaseException) -> ServiceError:
+        """The error a client gets for a request the backend failed: 503 while the engine is starting, which a retry
+        gets past, otherwise 500. The engine's own words go to the access log only."""
+        if isinstance(error, ServiceError):
+            return error
+        text = str(error) or type(error).__name__
+        if any(marker in text for marker in self.LIST_RETRYABLE_MARKERS):
+            return ServiceError(self.ENGINE_STARTING_MESSAGE, self.STATUS_UNAVAILABLE, "overloaded_error", detail=text)
+        return ServiceError(self.ENGINE_FAILED_MESSAGE, self.STATUS_INTERNAL, "api_error", detail=text)
+
+    def _failure_body(self, prepared: PreparedRequest, error: ServiceError, tracker: "_ResponsesTracker") -> str:
+        """What ends a body whose headers have gone when the request fails: the protocol's error event, or the error
+        envelope as the whole of a non-streaming body."""
+        protocol = prepared.protocol
+        if protocol.is_anthropic:
+            map_error = {"type": "error", "error": {"type": error.error_type, "message": str(error)}}
+        else:
+            map_error = {"error": {"message": str(error), "type": error.error_type, "param": error.param, "code": error.code}}
+        if not prepared.conversation_request.stream:
+            return json.dumps(map_error)
+        if protocol.is_anthropic:
+            return f"event: error\ndata: {json.dumps(map_error)}\n\n"
+        if protocol.name == "responses":
+            map_response = tracker.failed_response(str(error), prepared.model or self._config.served_model_name)
+            map_event = {"type": "response.failed", "response": map_response, "sequence_number": tracker.next_sequence()}
+            return f"event: response.failed\ndata: {json.dumps(map_event)}\n\n"
+        return f"data: {json.dumps(map_error)}\n\ndata: [DONE]\n\n"
 
     def _check_auth(
         self,

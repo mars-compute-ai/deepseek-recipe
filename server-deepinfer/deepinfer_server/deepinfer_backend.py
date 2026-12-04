@@ -452,13 +452,19 @@ class DeepInferBackend(InferenceBackend):
             event = await next_event()
             if isinstance(event, PrefillEvent):
                 cached_tokens = event.cached_tokens
-            yield InferenceChunk.ready(
-                prompt_usage=PromptUsage(
-                    prompt_tokens=request.prompt_tokens,
-                    prompt_cache_hit_tokens=cached_tokens,
-                ),
-                system_fingerprint=request.system_fingerprint,
+            is_refused = isinstance(event, TokenEvent) and event.is_finished and (
+                event.finish_reason in self.SET_FAILED_REASONS or event.finish_reason == self.RANK_FAILED_REASON
             )
+            if not is_refused:
+                # the engine took the request: the service sends the headers and the stream's first frames now, as
+                # DeepSeek's API does during the prefill; a request it refused gets its status from the loop's error
+                yield InferenceChunk.ready(
+                    prompt_usage=PromptUsage(
+                        prompt_tokens=request.prompt_tokens,
+                        prompt_cache_hit_tokens=cached_tokens,
+                    ),
+                    system_fingerprint=request.system_fingerprint,
+                )
             while True:
                 # every event already queued goes out in one chunk, so a request costs one hop per engine step,
                 # not one per token
