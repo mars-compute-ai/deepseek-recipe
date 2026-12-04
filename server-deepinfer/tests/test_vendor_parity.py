@@ -690,8 +690,7 @@ def test_a_duplicate_key_gets_the_vendors_answer(case: dict) -> None:
     """Each of the vendor's answers to a key given twice: 422 `duplicate field` on the objects it checks (the body,
     thinking, stream_options, a tool's function, a Chat message and its tool calls, a Messages message, metadata,
     reasoning), 200 elsewhere."""
-    backend = MockBackend(tokenizer=TOKENIZER, token_interval_seconds=0.0, is_serving_sampling_adjustments=True,
-                          vocab_size=129280)
+    backend = MockBackend(tokenizer=TOKENIZER, token_interval_seconds=0.0, is_serving_sampling_adjustments=True)
     body = case["body"]
     if case["status"] == 200:
         body = body.replace('"deepseek-flash"', json.dumps(MODEL))

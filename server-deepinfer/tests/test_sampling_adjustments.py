@@ -2,9 +2,7 @@
 handed over to one that applies them (DeepInfer's DEEPINFER_SAMPLING_PENALTIES). logit_bias is accepted in any shape
 and never handed over, as DeepSeek's API ignores it (logit_bias probe of 12-04; Raven's decision)."""
 
-import json
 import logging
-import os
 import types
 import pytest
 from deepinfer_server.backend import GenerationRequest
@@ -15,15 +13,13 @@ from test_guards import MODEL
 from test_guards import TOKENIZER
 from test_guards import make_client
 
-VOCAB_SIZE = 129280
 
 
 class SpyBackend(MockBackend):
     """The mock, keeping the requests it is handed."""
 
     def __init__(self, is_serving: bool) -> None:
-        super().__init__(tokenizer=TOKENIZER, token_interval_seconds=0.0, is_serving_sampling_adjustments=is_serving,
-                         vocab_size=VOCAB_SIZE if is_serving else None)
+        super().__init__(tokenizer=TOKENIZER, token_interval_seconds=0.0, is_serving_sampling_adjustments=is_serving)
         self.list_requests: list[GenerationRequest] = []
 
     async def generate(self, request: GenerationRequest):
@@ -142,24 +138,20 @@ def test_other_protocols_carry_no_adjustments() -> None:
     assert all(request.sampling_adjustments is None for request in spy.list_requests)
 
 
-# ---- the DeepInfer backend: sampling arguments, the capability check, the vocabulary
+# ---- the DeepInfer backend: sampling arguments, the capability check
 
 
-def stand_in_backend(tmp_path, *, has_fields: bool, has_config: bool = True, map_config: dict | None = None) -> DeepInferBackend:
-    """A DeepInferBackend that is never started, over a fake DeepInfer checkout and checkpoint."""
+def stand_in_backend(tmp_path, *, has_fields: bool) -> DeepInferBackend:
+    """A DeepInferBackend that is never started, over a fake DeepInfer checkout."""
     (tmp_path / "deepinfer" / "deepinfer").mkdir(parents=True)
     list_args = ["self", "temperature: float = 1.0", "top_p: float = 1.0", "so_args: dict | None = None"]
     if has_fields:
-        list_args += ["logit_bias: dict | None = None", "presence_penalty: float = 0.0", "frequency_penalty: float = 0.0"]
+        list_args += ["presence_penalty: float = 0.0", "frequency_penalty: float = 0.0"]
     source = "class SamplingParams:\n    def __init__(" + ", ".join(list_args) + ") -> None:\n        pass\n"
     (tmp_path / "deepinfer" / "deepinfer" / "sampling_params.py").write_text(source)
-    (tmp_path / "model").mkdir()
-    if has_config:
-        (tmp_path / "model" / "config.json").write_text(json.dumps(map_config or {"vocab_size": VOCAB_SIZE}))
     backend = object.__new__(DeepInferBackend)
-    backend._config = types.SimpleNamespace(deepinfer_root=str(tmp_path / "deepinfer"), model_path=str(tmp_path / "model"))
+    backend._config = types.SimpleNamespace(deepinfer_root=str(tmp_path / "deepinfer"))
     backend._is_serving_sampling_adjustments = None
-    backend._vocab_size = None
     return backend
 
 
@@ -183,38 +175,7 @@ def test_not_served_by_an_older_deepinfer_even_with_the_switch(tmp_path, monkeyp
     monkeypatch.setenv("DEEPINFER_SAMPLING_PENALTIES", "1")
     with caplog.at_level(logging.WARNING, logger=DeepInferBackend.LOGGER_NAME):
         assert stand_in_backend(tmp_path, has_fields=False).serves_sampling_adjustments() is False
-    assert "frequency_penalty, logit_bias, presence_penalty" in caplog.text
-
-
-def test_vocab_size_from_the_checkpoint(tmp_path) -> None:
-    assert stand_in_backend(tmp_path, has_fields=True).vocab_size() == VOCAB_SIZE
-
-
-def test_vocab_size_under_text_config(tmp_path) -> None:
-    """DeepSeek-V4.1-Flash-1017's config.json has no top-level vocab_size, only text_config.vocab_size (found by
-    7bcd0fdc; the same on spheron's weights): the check must still bound the token ids."""
-    map_config = {"architectures": ["DeepseekV41ForConditionalGeneration"], "text_config": {"vocab_size": VOCAB_SIZE}}
-    assert stand_in_backend(tmp_path, has_fields=True, map_config=map_config).vocab_size() == VOCAB_SIZE
-
-
-def test_vocab_size_top_level_wins(tmp_path) -> None:
-    map_config = {"vocab_size": 1000, "text_config": {"vocab_size": VOCAB_SIZE}}
-    assert stand_in_backend(tmp_path, has_fields=True, map_config=map_config).vocab_size() == 1000
-
-
-def test_vocab_size_of_the_real_checkpoint_shape(tmp_path) -> None:
-    """The real config.json, when this machine has the weights: the bound is 129280."""
-    real = "/ephemeral/projects/1203-dsv41-deploy-b300/models/DeepSeek-V4.1-Flash-1017/config.json"
-    real = os.environ.get("DSV41_CONFIG_JSON", real)
-    if not os.path.exists(real):
-        pytest.skip("no DeepSeek-V4.1-Flash-1017 config.json here")
-    with open(real) as file:
-        map_config = json.load(file)
-    assert stand_in_backend(tmp_path, has_fields=True, map_config=map_config).vocab_size() == VOCAB_SIZE
-
-
-def test_vocab_size_unknown_without_config(tmp_path) -> None:
-    assert stand_in_backend(tmp_path, has_fields=True, has_config=False).vocab_size() is None
+    assert "frequency_penalty, presence_penalty" in caplog.text
 
 
 def test_sampling_arguments_carry_the_adjustments() -> None:

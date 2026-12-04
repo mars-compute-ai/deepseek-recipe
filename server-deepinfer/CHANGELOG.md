@@ -45,6 +45,9 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 - **A Messages `output_config.format` schema stays out of the prompt.** It still constrains decoding, but is no
   longer rendered into the prompt or counted in `input_tokens`, as on DeepSeek's API (32 input tokens for the
   vendor's case, not 166). This reverts #19. (#21)
+- **`DEEPINFER_SAMPLING_PENALTIES` needs only the two penalties.** With `logit_bias` never sent (#29), the check of the
+  installed DeepInfer's `SamplingParams` asks for `presence_penalty` and `frequency_penalty` alone, and the backend no
+  longer reads the checkpoint's `vocab_size`, which only bounded `logit_bias` token ids. (#31)
 
 ### Fixed
 

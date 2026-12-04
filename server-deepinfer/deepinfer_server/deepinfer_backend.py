@@ -184,7 +184,6 @@ class DeepInferBackend(InferenceBackend):
         self._is_serving_images = is_serving_images
         # decided on first use, from DEEPINFER_SAMPLING_PENALTIES and the DeepInfer checkout
         self._is_serving_sampling_adjustments: bool | None = None
-        self._vocab_size: int | None = None
         self._is_pd = is_pd
         # under P/D: whether every completion rank reported so far takes image token ids; None before the first
         self._is_completion_taking_images: bool | None = None
@@ -315,37 +314,14 @@ class DeepInferBackend(InferenceBackend):
         return self._min_top_logprobs is None or self._min_top_logprobs >= self.TOP_LOGPROBS_MAX
 
     def serves_sampling_adjustments(self) -> bool:
-        """Whether `logit_bias` and the penalties reach the engine: DEEPINFER_SAMPLING_PENALTIES on (1 or true, as
-        DeepInfer reads it) and a DeepInfer whose SamplingParams takes the three fields. An older DeepInfer would
-        fail every such request on the unknown keyword, so the switch alone is not enough."""
+        """Whether the penalties reach the engine: DEEPINFER_SAMPLING_PENALTIES on (1 or true, as DeepInfer reads it)
+        and a DeepInfer whose SamplingParams takes both fields. An older DeepInfer would fail every such request on the
+        unknown keyword, so the switch alone is not enough."""
         if self._is_serving_sampling_adjustments is None:
             self._is_serving_sampling_adjustments = self._detect_sampling_adjustments()
         return self._is_serving_sampling_adjustments
 
-    def vocab_size(self) -> int | None:
-        """The checkpoint's vocabulary size, read once from config.json: `vocab_size`, or `text_config.vocab_size`
-        where the top level has none (DeepSeek-V4.1-Flash, a multimodal config); DeepInfer rejects a token id at or
-        above it. None when neither is there."""
-        if self._vocab_size is None:
-            self._vocab_size = 0
-            try:
-                with open(os.path.join(self._config.model_path, "config.json")) as file:
-                    map_config = json.load(file)
-                value = map_config.get("vocab_size")
-                if value is None and isinstance(map_config.get("text_config"), dict):
-                    value = map_config["text_config"].get("vocab_size")
-                if value is not None:
-                    self._vocab_size = int(value)
-            except (OSError, ValueError, TypeError, AttributeError):
-                pass
-            if not self._vocab_size:
-                logging.getLogger(self.LOGGER_NAME).warning(
-                    "no vocab_size in %s/config.json; logit_bias token ids are left to the engine to check",
-                    self._config.model_path,
-                )
-        return self._vocab_size or None
-
-    SET_SAMPLING_ADJUSTMENT_FIELDS = {"logit_bias", "presence_penalty", "frequency_penalty"}
+    SET_SAMPLING_ADJUSTMENT_FIELDS = {"presence_penalty", "frequency_penalty"}
 
     def _detect_sampling_adjustments(self) -> bool:
         switch = os.environ.get("DEEPINFER_SAMPLING_PENALTIES", "0").lower()
@@ -366,7 +342,7 @@ class DeepInferBackend(InferenceBackend):
         is_serving = self.SET_SAMPLING_ADJUSTMENT_FIELDS <= set_args
         if not is_serving:
             logging.getLogger(self.LOGGER_NAME).warning(
-                "DEEPINFER_SAMPLING_PENALTIES is on but %s takes no %s; non-empty logit_bias and non-zero penalties are refused with a 400",
+                "DEEPINFER_SAMPLING_PENALTIES is on but %s takes no %s; non-zero penalties are refused with a 400",
                 path,
                 ", ".join(sorted(self.SET_SAMPLING_ADJUSTMENT_FIELDS - set_args)),
             )
@@ -800,9 +776,9 @@ class DeepInferBackend(InferenceBackend):
     def _sampling_arguments(self, request: GenerationRequest) -> dict:
         """Translate the request's inference options into DeepInfer's SamplingParams.
 
-        `logit_bias`, `presence_penalty` and `frequency_penalty` are sent when the service set them
-        (`request.sampling_adjustments`, only for a DeepInfer that applies them); otherwise the service has already
-        refused any non-trivial one with a 400.
+        `presence_penalty` and `frequency_penalty` are sent when the service set them (`request.sampling_adjustments`,
+        only for a DeepInfer that applies them); otherwise the service has already refused a non-zero one with a 400.
+        `logit_bias` never is: DeepSeek's API ignores it.
         """
         options = request.inference_options
         map_sampling = {
