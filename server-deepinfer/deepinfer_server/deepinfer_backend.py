@@ -797,6 +797,8 @@ class DeepInferBackend(InferenceBackend):
         if options.logprobs:
             # SamplingParams ignores `logprobs`: the token's own log probability always comes back; this is the alternatives
             map_sampling["top_logprobs"] = options.top_logprobs or 0
+        if request.ignore_eos:
+            map_sampling["ignore_eos"] = True
         if request.sampling_adjustments:
             map_sampling.update(request.sampling_adjustments)
         constraint = request.resolve_output_constraint()

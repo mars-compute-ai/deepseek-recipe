@@ -774,6 +774,7 @@ class Service:
                 system_fingerprint=self._system_fingerprint,
                 output_constraint=output_constraint,
                 sampling_adjustments=self._sampling_adjustments(protocol, map_body),
+                ignore_eos=protocol.name == "chat_completions" and map_body.get("ignore_eos", False),
                 tool_call_grammar=tool_call_grammar,
             ),
         )
@@ -1065,7 +1066,7 @@ class Service:
         The body is parsed only when it names one of these fields, so most requests pay nothing.
         """
         if protocol.name == "chat_completions":
-            list_markers = [b'"presence_penalty"', b'"frequency_penalty"']
+            list_markers = [b'"presence_penalty"', b'"frequency_penalty"', b'"ignore_eos"']
         elif protocol.name == "messages":
             list_markers = [b'"temperature"', b'"output_config"']
         else:
@@ -1075,6 +1076,8 @@ class Service:
         map_body = json.loads(body)
         if not isinstance(map_body, dict):
             return {}
+        if protocol.name == "chat_completions" and "ignore_eos" in map_body and not isinstance(map_body["ignore_eos"], bool):
+            raise ServiceError("ignore_eos must be a boolean", self.STATUS_BAD_REQUEST, "invalid_request_error", param="ignore_eos")
         if protocol.name == "chat_completions" and not self._backend.serves_sampling_adjustments():
             for name in ("presence_penalty", "frequency_penalty"):
                 value = map_body.get(name)
