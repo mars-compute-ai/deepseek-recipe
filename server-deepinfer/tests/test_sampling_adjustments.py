@@ -33,6 +33,19 @@ def chat(backend, **map_extra):
     return make_client(backend).post(MAP_PATHS["chat_completions"], json=body)
 
 
+@pytest.mark.parametrize("options,expected", [({}, False), ({"ignore_eos": False}, False), ({"ignore_eos": True}, True)])
+def test_ignore_eos_reaches_engine_request(options, expected):
+    spy = SpyBackend(is_serving=False)
+    assert chat(spy, **options).status_code == 200
+    assert spy.list_requests[-1].ignore_eos is expected
+
+
+def test_ignore_eos_rejects_string():
+    spy = SpyBackend(is_serving=False)
+    assert chat(spy, ignore_eos="false").status_code == 400
+    assert not spy.list_requests
+
+
 # ---- a backend without them: #12's behaviour
 
 

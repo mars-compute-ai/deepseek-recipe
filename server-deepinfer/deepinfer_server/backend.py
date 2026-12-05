@@ -46,6 +46,7 @@ class GenerationRequest:
     system_fingerprint: str | None = None
     output_constraint: OutputConstraint | None = None
     sampling_adjustments: dict | None = None
+    ignore_eos: bool = False
     tool_call_grammar: str | None = None
 
     def resolve_output_constraint(self) -> OutputConstraint | None:
