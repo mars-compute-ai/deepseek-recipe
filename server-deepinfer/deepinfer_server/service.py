@@ -6,6 +6,7 @@ import logging
 import re
 import time
 import uuid
+import zlib
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from anyio import CancelScope
@@ -321,6 +322,16 @@ class Service:
         ),
     ]
     HEADER_REQUEST_ID = "x-request-id"
+    # where the service's own time went before the response's headers, in Server-Timing syntax (milliseconds): `body`
+    # waiting for the request body, `prepare` converting, rendering and encoding it, `first` from then to the first
+    # frame (for a stream, the engine has taken the request; for a JSON answer, its first byte). A gateway in front can
+    # fold it into its own Server-Timing.
+    HEADER_TIMING = "x-engine-timing"
+    # a gzip body decodes to at most this many bytes, as many as the gateway sends plain
+    MAX_DECODED_BODY_BYTES = 32 * 1024 * 1024
+    SET_IDENTITY_ENCODINGS = frozenset({"", "identity"})
+    STATUS_TOO_LARGE = 413
+    STATUS_UNSUPPORTED_MEDIA = 415
     STATUS_UNAUTHORIZED = 401
     STATUS_INTERNAL = 500
     STATUS_BAD_REQUEST = 400
@@ -486,6 +497,7 @@ class Service:
         body = await request.body()
         map_log["request_bytes"] = len(body)
         try:
+            body = await self._decoded_body(request, body, map_log)
             prepared = await run_in_threadpool(self._prepare, protocol, body, request_id)
         except ConversionError as error:
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error.body))
@@ -582,23 +594,30 @@ class Service:
             self._finish_log(map_log, start_time, failure.status_code, "unauthorized", None)
             return self._with_request_id(failure, request_id)
         body = await request.body()
+        body_time = time.monotonic()
         map_log["request_bytes"] = len(body)
-        map_log["request_sha256"] = hashlib.sha256(body).hexdigest()
+        map_log["body_seconds"] = round(body_time - start_time, 4)
         try:
+            body = await self._decoded_body(request, body, map_log)
+            map_log["request_sha256"] = hashlib.sha256(body).hexdigest()
             prepared = await run_in_threadpool(self._prepare, protocol, body, request_id)
         except ConversionError as error:
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error.body))
-            return self._with_request_id(self._conversion_error_response(protocol, error), request_id)
+            response = self._with_request_id(self._conversion_error_response(protocol, error), request_id)
+            return self._with_timing(response, start_time, body_time, time.monotonic())
         except ServiceError as error:
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, error.detail or str(error))
-            return self._with_request_id(self._error_response(protocol, error), request_id)
-        map_log["prepare_seconds"] = round(time.monotonic() - start_time, 4)
+            response = self._with_request_id(self._error_response(protocol, error), request_id)
+            return self._with_timing(response, start_time, body_time, time.monotonic())
+        prepared_time = time.monotonic()
+        map_log["prepare_seconds"] = round(prepared_time - start_time, 4)
         map_log["prompt_tokens"] = prepared.generation.prompt_tokens
         map_log["stream"] = prepared.conversation_request.stream
         if not self._backend.is_ready():
             error = ServiceError("the model is starting", self.STATUS_UNAVAILABLE, "overloaded_error")
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error))
-            return self._with_request_id(self._error_response(protocol, error), request_id)
+            response = self._with_request_id(self._error_response(protocol, error), request_id)
+            return self._with_timing(response, start_time, body_time, prepared_time)
         if prepared.conversation_request.stream:
             keepalive = self.KEEPALIVE_ANTHROPIC if protocol.is_anthropic else self.KEEPALIVE_OPENAI
             media_type = "text/event-stream"
@@ -619,13 +638,16 @@ class Service:
             await relay.close()
             self._finish_log(map_log, start_time, 499, "disconnected before the headers", None)
             return Response(status_code=499)
+        first_time = time.monotonic()
         if isinstance(first, _PumpFailure):
             await relay.close()
             error = self._generation_error(first.error)
             self._finish_log(map_log, start_time, error.status_code, "failed", None, error.detail or str(error))
-            return self._with_request_id(self._error_response(protocol, error), request_id)
+            response = self._with_request_id(self._error_response(protocol, error), request_id)
+            return self._with_timing(response, start_time, body_time, prepared_time, first_time)
         body_iter = self._relay_body(prepared, relay, first, map_log, start_time, keepalive)
-        return self._with_request_id(StreamingResponse(body_iter, media_type=media_type), request_id)
+        response = self._with_request_id(StreamingResponse(body_iter, media_type=media_type), request_id)
+        return self._with_timing(response, start_time, body_time, prepared_time, first_time)
 
     def _prepare(
         self,
@@ -1328,6 +1350,80 @@ class Service:
     ) -> Response:
         """Return the response with the request id header set."""
         response.headers[self.HEADER_REQUEST_ID] = request_id
+        return response
+
+    async def _decoded_body(
+        self,
+        request: Request,
+        body: bytes,
+        map_log: dict,
+    ) -> bytes:
+        """The request body as its `Content-Encoding` says to read it: as sent, or gunzipped.
+
+        A gzip body is decoded off the event loop, so a long prompt does not hold up the frames of the streams in
+        flight, and the access log keeps both sizes: `request_bytes` decoded, `wire_bytes` as sent.
+
+        Raises:
+            ServiceError: 415 for another encoding, 400 for a body that is not one whole gzip member, 413 for one
+                that decodes past MAX_DECODED_BODY_BYTES
+        """
+        encoding = request.headers.get("content-encoding", "").strip().lower()
+        if encoding in self.SET_IDENTITY_ENCODINGS:
+            return body
+        if encoding != "gzip":
+            raise ServiceError(
+                f"unsupported content-encoding: {encoding}; send the body plain or as gzip",
+                self.STATUS_UNSUPPORTED_MEDIA,
+                "invalid_request_error",
+            )
+        map_log["wire_bytes"] = len(body)
+        decoded = await run_in_threadpool(self._gunzip, body)
+        map_log["request_bytes"] = len(decoded)
+        return decoded
+
+    def _gunzip(
+        self,
+        body: bytes,
+    ) -> bytes:
+        """Decode one gzip member, never past MAX_DECODED_BODY_BYTES + 1 bytes."""
+        decoder = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+        try:
+            decoded = decoder.decompress(body, self.MAX_DECODED_BODY_BYTES + 1)
+        except zlib.error as error:
+            raise ServiceError(
+                "the gzip body is not valid gzip",
+                self.STATUS_BAD_REQUEST,
+                "invalid_request_error",
+            ) from error
+        if len(decoded) > self.MAX_DECODED_BODY_BYTES:
+            raise ServiceError(
+                f"the gzip body decodes to more than {self.MAX_DECODED_BODY_BYTES} bytes",
+                self.STATUS_TOO_LARGE,
+                "invalid_request_error",
+            )
+        if not decoder.eof or decoder.unused_data:
+            raise ServiceError(
+                "the gzip body is not one whole gzip member",
+                self.STATUS_BAD_REQUEST,
+                "invalid_request_error",
+            )
+        return decoded
+
+    def _with_timing(
+        self,
+        response: Response,
+        start_time: float,
+        body_time: float,
+        prepared_time: float,
+        first_time: float | None = None,
+    ) -> Response:
+        """Return the response with the service's timing header: body, prepare and, once known, first."""
+        list_stages = [("body", body_time - start_time), ("prepare", prepared_time - body_time)]
+        if first_time is not None:
+            list_stages.append(("first", first_time - prepared_time))
+        response.headers[self.HEADER_TIMING] = ", ".join(
+            f"{name};dur={max(0.0, seconds) * 1000:.1f}" for name, seconds in list_stages
+        )
         return response
 
     @classmethod

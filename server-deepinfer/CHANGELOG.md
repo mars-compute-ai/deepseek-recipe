@@ -7,6 +7,19 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ## Unreleased
 
+### Added
+
+- **Where the service's time went, per request.** Every protocol answer carries `x-engine-timing` in Server-Timing
+  syntax (milliseconds): `body` waiting for the request body, `prepare` converting, rendering and encoding it, and
+  `first` from then to the first frame (for a stream, the engine has taken the request; for a JSON answer, its first
+  byte). A refusal carries the stages it reached. The access log adds `body_seconds`; `prepare_seconds` keeps its
+  meaning (from the request's start, body wait included).
+- **A request body may be sent gzip-compressed** (`Content-Encoding: gzip`) on all three protocols and Messages
+  `count_tokens`, and is served as the same body sent plain. It is decoded off the event loop, at most 32 MiB decoded.
+  Another encoding is a 415, a body that is not one whole gzip member a 400, and one that decodes past 32 MiB a 413,
+  each in the protocol's error envelope with type `invalid_request_error`. The access log's `request_bytes` is the
+  decoded size, and a compressed request adds `wire_bytes`, its size as sent.
+
 ### Changed
 
 - **Messages `disable_parallel_tool_use` is ignored for `any` and `tool`**, as DeepSeek's Anthropic API guide says
