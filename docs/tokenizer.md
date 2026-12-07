@@ -69,7 +69,11 @@ reasoning content as explicit special tokens. During tokenization, each special
 range encodes as the token ID of its spelling, and the text between special
 ranges is plain text, encoded without the added vocabulary. `PromptTokenizer`
 encodes the plain regions as one batch, which the `tokenizers` crate can encode
-in parallel, depending on its `TOKENIZERS_PARALLELISM` setting.
+in parallel, depending on its `TOKENIZERS_PARALLELISM` setting. With the V4 and
+V4.1 tokenizers, a plain region longer than 16 KiB goes into the batch as
+pieces cut where the pre-tokenizer splits the text anyway (before a space
+between two ASCII letters, and at the start of a run of its CJK class), so one
+long message is encoded in parallel too, to the same token IDs.
 
 A special-token spelling typed into a user message is plain text, so it cannot
 act as a control token. A caller that tokenizes `RenderedPrompt::prompt` itself

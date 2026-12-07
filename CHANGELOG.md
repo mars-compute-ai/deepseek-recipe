@@ -8,6 +8,19 @@ minor version can contain incompatible changes.
 
 ## Unreleased
 
+### Changed
+
+- **A long message is encoded in parallel.** `PromptTokenizer` encoded each
+  plain region between special tokens as one item of a parallel batch, so a
+  prompt whose length is mostly one message was encoded on one thread (about
+  0.3–0.4 ms per KB, 190–250 ms for 600 KB). With the V4 and V4.1 tokenizers,
+  a plain region longer than 16 KiB now goes into the batch as pieces cut
+  where the pre-tokenizer splits the text anyway: before a space between two
+  ASCII letters, and at the start of a run of its CJK class. The token IDs are
+  the same; on 10 cores a 600 KB message encodes 4.9× faster (193 → 39 ms).
+  Any other tokenizer (another pre-tokenizer, a normalizer, BPE dropout,
+  padding or truncation) is encoded as before.
+
 ## 0.2.0 - 2026-10-20
 
 This release changes the public API of every crate and of the Python package.
