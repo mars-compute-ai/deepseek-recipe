@@ -19,6 +19,17 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   Another encoding is a 415, a body that is not one whole gzip member a 400, and one that decodes past 32 MiB a 413,
   each in the protocol's error envelope with type `invalid_request_error`. The access log's `request_bytes` is the
   decoded size, and a compressed request adds `wire_bytes`, its size as sent.
+- **A request can be held for its admission.** A gateway whose admission runs far from the engine can send the body
+  ahead, with `x-hold-id` (16 to 64 of `A-Z a-z 0-9 _ -`): the service reads and prepares it, then starts nothing on
+  the engine until `POST /v1/holds/{id}` with `{"decision": "go"}` (the generation starts) or `{"decision": "cancel"}`
+  (a 409, `code: "hold_cancelled"`). That route takes its own key, `--hold-decision-key-file`, which only the admitting
+  gateway holds; the engine's API key cannot decide. A decision may come before its request: it answers
+  `{"status": "recorded"}` and is kept for `--hold-seconds` (15 by default), else `{"status": "applied"}`. Sending the
+  same decision again is a 200, the other one a 409. A held request with no decision in `--hold-seconds` is a 504
+  `timeout_error`; one whose client leaves is dropped. At most 1,024 holds wait or are kept at once; past that, a new
+  one is a 503 `overloaded_error`. Without the key file, `x-hold-id` is a 400 and the route a 404, and `/info` says
+  `holds_requests: false`. A held request's `x-engine-timing` adds `hold` between `prepare` and `first`, and the
+  access log adds `hold_id`, `hold_seconds` and `hold_outcome`.
 
 ### Changed
 

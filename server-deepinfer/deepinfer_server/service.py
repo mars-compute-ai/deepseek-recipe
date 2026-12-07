@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import hmac
 import ipaddress
 import json
 import logging
@@ -8,6 +9,8 @@ import time
 import uuid
 import zlib
 from collections.abc import AsyncIterator
+from collections.abc import Awaitable
+from collections.abc import Callable
 from dataclasses import dataclass
 from anyio import CancelScope
 from deepseek_recipe import CalcResizeError
@@ -66,6 +69,9 @@ class ServiceConfig:
             Responses and Messages always fill
         system_fingerprint: what every chat answer says in `system_fingerprint`; by default
             derived from the deployment, its commits and layout (`Service.fingerprint_of`)
+        hold_decision_key: the bearer key of POST /v1/holds/{id}, which only the admitting gateway holds; None
+            turns holding off, and a request sent with `x-hold-id` is refused
+        hold_seconds: how long a held request waits for its decision, and a decision for its request
     """
 
     served_model_name: str
@@ -77,6 +83,8 @@ class ServiceConfig:
     map_info: dict
     reasoning_content_behavior: str = "reject"
     system_fingerprint: str | None = None
+    hold_decision_key: str | None = None
+    hold_seconds: float = 15.0
 
 
 class DestinationFilter:
@@ -186,6 +194,97 @@ class PreparedRequest:
 
 _CLIENT_GONE = object()
 """What `_first_item` returns when the client disconnected before the headers."""
+
+
+@dataclass
+class _HoldEntry:
+    """One hold id: its decision once made, whether a request waits on it, and when an unclaimed decision lapses."""
+
+    decision: asyncio.Future
+    expires_at: float
+    is_waited: bool = False
+
+
+class _HoldConflict(Exception):
+    """The other decision for a hold id already decided."""
+
+
+class _HoldsFull(Exception):
+    """No room for another held request or recorded decision."""
+
+
+class _Holds:
+    """Held requests and their admission decisions, by hold id, on the service's event loop.
+
+    A held request waits for its id's decision after preparation; a decision that arrives first is kept until its
+    request comes or `hold_seconds` pass. Waiting requests and kept decisions together are at most `max_entries`.
+    """
+
+    SET_DECISIONS = frozenset({"go", "cancel"})
+
+    def __init__(self, max_entries: int) -> None:
+        self._max_entries = max_entries
+        self._map_entries: dict[str, _HoldEntry] = {}
+
+    def is_waiting(self, hold_id: str) -> bool:
+        entry = self._map_entries.get(hold_id)
+        return entry is not None and entry.is_waited and not entry.decision.done()
+
+    def decide(self, hold_id: str, decision: str, now: float, lapse_seconds: float) -> str:
+        """Record `decision` for `hold_id`: "applied" when its request is waiting, else "recorded".
+
+        Raises:
+            _HoldConflict: the id already has the other decision
+            _HoldsFull: the id is new and there is no room
+        """
+        entry = self._entry(hold_id, now, lapse_seconds)
+        if entry.decision.done():
+            if entry.decision.result() != decision:
+                raise _HoldConflict(hold_id)
+        else:
+            entry.decision.set_result(decision)
+        return "applied" if entry.is_waited else "recorded"
+
+    async def wait(
+        self,
+        hold_id: str,
+        now: float,
+        seconds: float,
+        gone: Callable[[], Awaitable[None]],
+    ) -> str:
+        """Wait for `hold_id`'s decision: "go", "cancel", "expired" (none in `seconds`), "gone" (the client went
+        first), "in_use" (another request waits on the id) or "full" (no room for a new id)."""
+        try:
+            entry = self._entry(hold_id, now, seconds)
+        except _HoldsFull:
+            return "full"
+        if entry.is_waited:
+            return "in_use"
+        entry.is_waited = True
+        watch = asyncio.ensure_future(gone())
+        try:
+            done, _ = await asyncio.wait({entry.decision, watch}, timeout=seconds, return_when=asyncio.FIRST_COMPLETED)
+            if entry.decision in done:
+                return entry.decision.result()
+            return "gone" if watch in done else "expired"
+        finally:
+            watch.cancel()
+            await asyncio.gather(watch, return_exceptions=True)
+            if self._map_entries.get(hold_id) is entry:
+                del self._map_entries[hold_id]
+
+    def _entry(self, hold_id: str, now: float, lapse_seconds: float) -> _HoldEntry:
+        """The id's entry, made if new (or lapsed) after dropping lapsed decisions nobody waits on."""
+        entry = self._map_entries.get(hold_id)
+        if entry is not None and (entry.is_waited or entry.expires_at > now):
+            return entry
+        for lapsed in [key for key, value in self._map_entries.items() if not value.is_waited and value.expires_at <= now]:
+            del self._map_entries[lapsed]
+        if len(self._map_entries) >= self._max_entries:
+            raise _HoldsFull(hold_id)
+        entry = _HoldEntry(decision=asyncio.get_running_loop().create_future(), expires_at=now + lapse_seconds)
+        self._map_entries[hold_id] = entry
+        return entry
 
 
 @dataclass(frozen=True)
@@ -327,6 +426,10 @@ class Service:
     # frame (for a stream, the engine has taken the request; for a JSON answer, its first byte). A gateway in front can
     # fold it into its own Server-Timing.
     HEADER_TIMING = "x-engine-timing"
+    # a request sent ahead of its admission: prepared, then held without generating until POST /v1/holds/{id}
+    HEADER_HOLD_ID = "x-hold-id"
+    RE_HOLD_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
+    MAX_HOLDS = 1024
     # a gzip body decodes to at most this many bytes, as many as the gateway sends plain
     MAX_DECODED_BODY_BYTES = 32 * 1024 * 1024
     SET_IDENTITY_ENCODINGS = frozenset({"", "identity"})
@@ -337,6 +440,9 @@ class Service:
     STATUS_BAD_REQUEST = 400
     STATUS_UNPROCESSABLE = 422
     STATUS_UNAVAILABLE = 503
+    STATUS_NOT_FOUND = 404
+    STATUS_CONFLICT = 409
+    STATUS_GATEWAY_TIMEOUT = 504
     ENGINE_STARTING_MESSAGE = "the model is starting"
     ENGINE_FAILED_MESSAGE = "the engine failed while serving the request"
     # a BackendError's words for an engine that cannot take requests yet; every refusal of one request (ADD_REFUSED:
@@ -416,6 +522,7 @@ class Service:
         self._config = config
         self._backend = backend
         self._tokenizer = tokenizer
+        self._holds = _Holds(self.MAX_HOLDS)
         self._encoding = DeepseekV41Encoding().with_tokenizer(tokenizer)
         reasoning_content_behavior = self.MAP_REASONING_CONTENT_BEHAVIORS.get(config.reasoning_content_behavior)
         if reasoning_content_behavior is None:
@@ -466,6 +573,7 @@ class Service:
         app.add_api_route("/health", self._health, methods=["GET"])
         app.add_api_route("/info", self._info, methods=["GET"])
         app.add_api_route("/flush_cache", self._flush_cache, methods=["POST"])
+        app.add_api_route("/v1/holds/{hold_id}", self._decide_hold, methods=["POST"])
         return app
 
     @staticmethod
@@ -593,6 +701,13 @@ class Service:
         if failure is not None:
             self._finish_log(map_log, start_time, failure.status_code, "unauthorized", None)
             return self._with_request_id(failure, request_id)
+        hold_id = request.headers.get(self.HEADER_HOLD_ID)
+        if hold_id is not None:
+            map_log["hold_id"] = hold_id[:64]
+            refusal = self._hold_refusal(hold_id)
+            if refusal is not None:
+                self._finish_log(map_log, start_time, refusal.status_code, "rejected", None, str(refusal))
+                return self._with_request_id(self._error_response(protocol, refusal), request_id)
         body = await request.body()
         body_time = time.monotonic()
         map_log["request_bytes"] = len(body)
@@ -613,11 +728,28 @@ class Service:
         map_log["prepare_seconds"] = round(prepared_time - start_time, 4)
         map_log["prompt_tokens"] = prepared.generation.prompt_tokens
         map_log["stream"] = prepared.conversation_request.stream
+        held_time = None
+        if hold_id is not None:
+            # nothing reaches the backend before the admitting gateway's go
+            outcome = await self._holds.wait(
+                hold_id, prepared_time, self._config.hold_seconds, lambda: self._wait_for_disconnect(request)
+            )
+            held_time = time.monotonic()
+            map_log["hold_seconds"] = round(held_time - prepared_time, 4)
+            map_log["hold_outcome"] = outcome
+            if outcome == "gone":
+                self._finish_log(map_log, start_time, 499, "disconnected while held", None)
+                return Response(status_code=499)
+            if outcome != "go":
+                error = self._hold_error(outcome)
+                self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error))
+                response = self._with_request_id(self._error_response(protocol, error), request_id)
+                return self._with_timing(response, start_time, body_time, prepared_time, held_time=held_time)
         if not self._backend.is_ready():
             error = ServiceError("the model is starting", self.STATUS_UNAVAILABLE, "overloaded_error")
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error))
             response = self._with_request_id(self._error_response(protocol, error), request_id)
-            return self._with_timing(response, start_time, body_time, prepared_time)
+            return self._with_timing(response, start_time, body_time, prepared_time, held_time=held_time)
         if prepared.conversation_request.stream:
             keepalive = self.KEEPALIVE_ANTHROPIC if protocol.is_anthropic else self.KEEPALIVE_OPENAI
             media_type = "text/event-stream"
@@ -644,10 +776,10 @@ class Service:
             error = self._generation_error(first.error)
             self._finish_log(map_log, start_time, error.status_code, "failed", None, error.detail or str(error))
             response = self._with_request_id(self._error_response(protocol, error), request_id)
-            return self._with_timing(response, start_time, body_time, prepared_time, first_time)
+            return self._with_timing(response, start_time, body_time, prepared_time, first_time, held_time)
         body_iter = self._relay_body(prepared, relay, first, map_log, start_time, keepalive)
         response = self._with_request_id(StreamingResponse(body_iter, media_type=media_type), request_id)
-        return self._with_timing(response, start_time, body_time, prepared_time, first_time)
+        return self._with_timing(response, start_time, body_time, prepared_time, first_time, held_time)
 
     def _prepare(
         self,
@@ -1409,6 +1541,70 @@ class Service:
             )
         return decoded
 
+    def _hold_refusal(self, hold_id: str) -> ServiceError | None:
+        """Why a request sent with `x-hold-id` cannot be held, checked before its body is read; None if it can."""
+        if self._config.hold_decision_key is None:
+            return ServiceError("this service does not hold requests", self.STATUS_BAD_REQUEST, "invalid_request_error")
+        if not self.RE_HOLD_ID.fullmatch(hold_id):
+            return ServiceError(
+                f"{self.HEADER_HOLD_ID} must be 16 to 64 of A-Z, a-z, 0-9, _ and -",
+                self.STATUS_BAD_REQUEST,
+                "invalid_request_error",
+            )
+        return None
+
+    def _hold_error(self, outcome: str) -> ServiceError:
+        """The answer to a held request that does not run."""
+        if outcome == "cancel":
+            return ServiceError("the request was not admitted", self.STATUS_CONFLICT, "invalid_request_error", code="hold_cancelled")
+        if outcome == "expired":
+            return ServiceError("no admission decision came in time", self.STATUS_GATEWAY_TIMEOUT, "timeout_error")
+        if outcome == "in_use":
+            return ServiceError(
+                f"another request is held with this {self.HEADER_HOLD_ID}", self.STATUS_CONFLICT, "invalid_request_error"
+            )
+        return ServiceError("too many requests are held", self.STATUS_UNAVAILABLE, "overloaded_error")
+
+    async def _decide_hold(self, request: Request, hold_id: str) -> Response:
+        """Take the admitting gateway's decision for a held request: go starts its generation, cancel ends it."""
+        protocol = self.LIST_PROTOCOLS[0]
+        key = self._config.hold_decision_key
+        if key is None:
+            return self._error_response(
+                protocol, ServiceError("this service does not hold requests", self.STATUS_NOT_FOUND, "not_found_error")
+            )
+        presented = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+        if not hmac.compare_digest(presented.encode(), key.encode()):
+            return self._error_response(
+                protocol, ServiceError("invalid hold decision key", self.STATUS_UNAUTHORIZED, "authentication_error")
+            )
+        try:
+            document = json.loads(await request.body())
+        except ValueError:
+            document = None
+        decision = document.get("decision") if isinstance(document, dict) else None
+        if not self.RE_HOLD_ID.fullmatch(hold_id) or decision not in _Holds.SET_DECISIONS:
+            return self._error_response(
+                protocol,
+                ServiceError(
+                    'send {"decision": "go"} or {"decision": "cancel"} to a valid hold id',
+                    self.STATUS_BAD_REQUEST,
+                    "invalid_request_error",
+                ),
+            )
+        try:
+            status = self._holds.decide(hold_id, decision, time.monotonic(), self._config.hold_seconds)
+        except _HoldConflict:
+            return self._error_response(
+                protocol,
+                ServiceError("the hold already has the other decision", self.STATUS_CONFLICT, "invalid_request_error"),
+            )
+        except _HoldsFull:
+            return self._error_response(
+                protocol, ServiceError("too many requests are held", self.STATUS_UNAVAILABLE, "overloaded_error")
+            )
+        return JSONResponse({"status": status})
+
     def _with_timing(
         self,
         response: Response,
@@ -1416,11 +1612,15 @@ class Service:
         body_time: float,
         prepared_time: float,
         first_time: float | None = None,
+        held_time: float | None = None,
     ) -> Response:
-        """Return the response with the service's timing header: body, prepare and, once known, first."""
+        """Return the response with the service's timing header: body, prepare, hold for a held request, and first
+        once known."""
         list_stages = [("body", body_time - start_time), ("prepare", prepared_time - body_time)]
+        if held_time is not None:
+            list_stages.append(("hold", held_time - prepared_time))
         if first_time is not None:
-            list_stages.append(("first", first_time - prepared_time))
+            list_stages.append(("first", first_time - (held_time if held_time is not None else prepared_time)))
         response.headers[self.HEADER_TIMING] = ", ".join(
             f"{name};dur={max(0.0, seconds) * 1000:.1f}" for name, seconds in list_stages
         )
