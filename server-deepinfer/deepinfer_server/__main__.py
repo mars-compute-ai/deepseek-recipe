@@ -193,6 +193,7 @@ def main() -> None:
             "layout": (f"{args.prompt_dp_size or args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
             "prefix_cache": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1",
             "decode_writeback": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1" and os.environ.get("DEEPINFER_MOONCAKE_DECODE_WRITEBACK") == "1",
+            "swa_replay": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1" and os.environ.get("DEEPINFER_MOONCAKE_SWA_REPLAY") == "1",
         },
     )
     if args.backend == "deepinfer":
