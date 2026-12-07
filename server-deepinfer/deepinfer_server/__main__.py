@@ -58,6 +58,20 @@ def main() -> None:
     parser.add_argument("--served-model-name", default="deepseek-v4.1-flash-1017-di")
     parser.add_argument("--model-alias", action="append", default=["deepseek-flash", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash-1017"])
     parser.add_argument("--api-key-file", type=Path, help="a file holding the bearer key; omitted, any request is accepted")
+    parser.add_argument(
+        "--hold-decision-key-file",
+        type=Path,
+        help=(
+            "a file holding the key that decides held requests (POST /v1/holds/{id}), kept by the admitting gateway "
+            "alone; omitted, a request sent with x-hold-id is refused"
+        ),
+    )
+    parser.add_argument(
+        "--hold-seconds",
+        type=float,
+        default=15.0,
+        help="how long a held request waits for its decision, and a decision for its request",
+    )
     parser.add_argument("--tokenizer", type=Path, default=TOKENIZER_DEFAULT)
     parser.add_argument(
         "--context-limit",
@@ -151,6 +165,11 @@ def main() -> None:
     )
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     api_key = args.api_key_file.read_text().strip() if args.api_key_file else None
+    hold_decision_key = args.hold_decision_key_file.read_text().strip() if args.hold_decision_key_file else None
+    if hold_decision_key is not None and (not hold_decision_key or hold_decision_key == api_key):
+        parser.error("--hold-decision-key-file must hold a key of its own, not empty and not the API key")
+    if not 0 < args.hold_seconds <= 300:
+        parser.error("--hold-seconds must be more than 0 and at most 300")
     config = ServiceConfig(
         served_model_name=args.served_model_name,
         list_model_aliases=args.model_alias,
@@ -159,6 +178,8 @@ def main() -> None:
         heartbeat_seconds=args.heartbeat_seconds,
         deployment=args.deployment,
         reasoning_content_behavior=args.reasoning_content_behavior,
+        hold_decision_key=hold_decision_key,
+        hold_seconds=args.hold_seconds,
         map_info={
             "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "deepinfer_commit": ServiceInfo.git_commit(args.deepinfer_root),
@@ -166,6 +187,7 @@ def main() -> None:
             "context_limit": args.context_limit,
             "model_context_window": MODEL_CONTEXT_WINDOW,
             "reasoning_content_behavior": args.reasoning_content_behavior,
+            "holds_requests": hold_decision_key is not None,
             "serves_images": args.serve_images if args.backend == "deepinfer" else True,
             "max_running_requests": args.max_num_seqs * args.dp_size if args.backend == "deepinfer" else None,
             "layout": (f"{args.prompt_dp_size or args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
