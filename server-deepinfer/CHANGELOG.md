@@ -9,6 +9,14 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Changed
 
+- **A prompt that shares a long start with an earlier one reuses that start**, as DeepSeek's API does. The image
+  sets `DEEPINFER_MOONCAKE_SWA_REPLAY=1`, the hit rule of DeepSeek's deployment Q&A: when the sliding-window state at
+  the longest stored length was not kept, the hit is one 128-token block shorter and that block's window is replayed.
+  States are kept only near each prompt's end, so before this a prompt whose last tenth differed from an earlier
+  prompt's reused nothing (`cached_tokens` 0 where DeepSeek's API reported 89.6%). `cached_tokens` now counts the
+  reused start. The replayed block is approximate, as the Q&A says: its first 127 tokens attend a window cut at the
+  block's start. `GET /info` reports `swa_replay`.
+
 - **Messages `disable_parallel_tool_use` is ignored for `any` and `tool`**, as DeepSeek's Anthropic API guide says
   ("disable_parallel_tool_use is ignored" for `auto`, `any` and `tool`) and as the recipe already did for `auto` and
   for a named tool outside thinking mode. A call the service forces (a named tool in thinking mode, #22; `any` outside
