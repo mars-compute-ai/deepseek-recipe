@@ -19,6 +19,17 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   between steps, and with prompts of about 100k tokens (half a megabyte per command) it took in about one per step:
   after a burst, time to first token grew to tens of seconds while the requests waited before the engine. A prompt
   rank's step now takes adds up to about 1M prompt tokens (each add loads its cached prefix before the step runs).
+  The intake thread is off unless `DEEPINFER_RANK_INTAKE=1`.
+- **A burst no longer stalls the prompt ranks (prompt feeder).** With intake on, a prompt rank keeps the burst in
+  order in its own queue and lets at most `DEEPINFER_PROMPT_WAITING_CAP` (default 64; 0 turns it off) requests wait
+  in the engine, counting those the engine holds while their cached prefix loads. With the whole burst inside the
+  engine at once, prefix loads took every state slot and prefill stopped.
+- **A prompt rank's prefill budget can differ from decode's.** `DEEPINFER_SERVER_PROMPT_MAX_NUM_BATCHED_TOKENS` sets
+  the tokens a prompt rank computes per step (`..._COMPLETION_...` for decode ranks); unset, both use
+  `--max-num-batched-tokens`.
+- The AgentX deployment on 8x B300 (3 prompt + 5 decode ranks) runs with `DEEPINFER_RANK_INTAKE=1`,
+  `DEEPINFER_PROMPT_WAITING_CAP=64`, `DEEPINFER_SERVER_PROMPT_MAX_NUM_BATCHED_TOKENS=32768` and DeepInfer's
+  `DEEPINFER_PREFIX_ASYNC_LOAD=1` (whose hold loading is on by default).
 - **Where the service's time went, per request.** Every protocol answer carries `x-engine-timing` in Server-Timing
   syntax (milliseconds): `body` waiting for the request body, `prepare` converting, rendering and encoding it, and
   `first` from then to the first frame (for a stream, the engine has taken the request; for a JSON answer, its first
