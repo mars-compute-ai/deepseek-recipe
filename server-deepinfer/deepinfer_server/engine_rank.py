@@ -473,7 +473,14 @@ class EngineRank:
                         self._warn(f"aborting {command.request_id} failed, the rank goes on", traceback.format_exc())
             if feeder is not None:
                 scheduler = getattr(engine, "scheduler", None)  # every prompt engine has one; a stand-in may not
-                for command in feeder.take(len(scheduler.waiting) if scheduler is not None else 0):
+                # catch7 (12-08 night): a prompt engine that holds loading requests out of its waiting queue counts
+                # them too (num_waiting_prompts), so the cap still bounds what the engine has taken in
+                counter = getattr(engine, "num_waiting_prompts", None)
+                if callable(counter):
+                    num_waiting = counter()
+                else:
+                    num_waiting = len(scheduler.waiting) if scheduler is not None else 0
+                for command in feeder.take(num_waiting):
                     add_one(command)
             if list_prefill_events:
                 self._outbox.put(list(list_prefill_events))

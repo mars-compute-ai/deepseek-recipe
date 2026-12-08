@@ -131,12 +131,13 @@ def stubs(monkeypatch: pytest.MonkeyPatch):
         engine.is_parked = True
 
 
-def run_rank(stubs, monkeypatch, commands, *, intake: bool, per_step: int, cap: int | None = None, settle_s: float = 1.5):
+def run_rank(stubs, monkeypatch, commands, *, intake: bool, per_step: int, cap: int | None = None, settle_s: float = 1.5,
+             engine_cls=None):
     """Start the real loop on a prompt rank, put the commands, let it run, and return (engine, events)."""
     monkeypatch.setenv("DEEPINFER_RANK_INTAKE", "1" if intake else "0")
     if cap is not None:
         monkeypatch.setenv("DEEPINFER_PROMPT_WAITING_CAP", str(cap))
-    engine = FakeEngine(per_step)
+    engine = (engine_cls or FakeEngine)(per_step)
     stubs["engine"] = engine
     stubs["engines"].append(engine)
     inbox, outbox = queue.Queue(), queue.Queue()
@@ -172,6 +173,39 @@ def test_loop_with_intake_never_lets_more_than_the_cap_wait_in_the_engine(stubs,
     engine, _ = run_rank(stubs, monkeypatch, commands, intake=True, per_step=4, cap=64, settle_s=3.0)
     assert len(engine.list_added) == 500
     assert engine.scheduler.max_waiting <= 64
+
+
+class HoldingEngine(FakeEngine):
+    """catch7: like a prompt engine with DEEPINFER_PREFIX_HOLD_LOADING=1, it keeps each added request out of its waiting
+    queue for a step (its prefix "loads") and reports the held ones through num_waiting_prompts."""
+
+    def __init__(self, per_step: int) -> None:
+        super().__init__(per_step)
+        self.list_held = []
+        self.max_total = 0
+
+    def num_waiting_prompts(self) -> int:
+        return len(self.scheduler.waiting) + len(self.list_held)
+
+    def add_request(self, user_id, request_id, sampling_params, prompt_token_ids, multi_modal_data, extra):
+        self.list_added.append(request_id)
+        seq = FakeSeq(request_id)
+        self.list_held.append(seq)
+        self.max_total = max(self.max_total, self.num_waiting_prompts())
+        return seq
+
+    def step(self):
+        self.scheduler.waiting.extend(self.list_held)  # the loads ended
+        self.list_held = []
+        return super().step()
+
+
+def test_loop_counts_held_loading_requests_against_the_cap(stubs, monkeypatch) -> None:
+    commands = [add(f"r{index}") for index in range(500)]
+    engine, events = run_rank(stubs, monkeypatch, commands, intake=True, per_step=4, cap=64, settle_s=3.0, engine_cls=HoldingEngine)
+    assert len(engine.list_added) == 500
+    assert engine.max_total <= 64  # waiting + held: the held ones are counted, not invisible to the cap
+    assert [e.request_id for e in events if isinstance(e, PrefillEvent)] == [c.request_id for c in commands]
 
 
 def test_loop_without_the_cap_gives_the_engine_the_whole_burst(stubs, monkeypatch) -> None:
