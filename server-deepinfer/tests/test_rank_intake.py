@@ -13,6 +13,20 @@ import pytest
 from deepinfer_server.engine_rank import AddCommand, EngineRank, RankConfig
 
 
+@pytest.fixture(autouse=True)
+def intake_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The intake thread is off by default since 12-08; these tests are about it."""
+    monkeypatch.setenv("DEEPINFER_RANK_INTAKE", "1")
+
+
+def test_intake_is_off_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without DEEPINFER_RANK_INTAKE=1 the loop reads the inbox itself, as 2a0b1ca does (no thread, no token budget)."""
+    monkeypatch.delenv("DEEPINFER_RANK_INTAKE")
+    rank = make_rank(multiprocessing.get_context("spawn").Queue())
+    rank._start_intake()
+    assert rank._intake is None
+
+
 def make_rank(inbox) -> EngineRank:
     config = RankConfig(
         deepinfer_root="/nonexistent",

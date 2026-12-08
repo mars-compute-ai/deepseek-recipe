@@ -337,7 +337,7 @@ class EngineRank:
         while True:
             list_prefill_events = []
             list_events = []
-            for command in self._drain_inbox(self.PROMPT_ADD_TOKENS_PER_STEP if is_prompt else None):
+            for command in self._drain_inbox(self.PROMPT_ADD_TOKENS_PER_STEP if is_prompt and self._intake is not None else None):
                 if isinstance(command, FlushCommand):
                     try:
                         self._outbox.put(FlushEvent(num_removed=engine.clear_prefix_cache(), detail=""))
@@ -549,6 +549,11 @@ class EngineRank:
         about one command per step and a burst of long prompts queued for minutes before the engine saw them. The
         thread blocks on the inbox and moves every command, in order, to an in-process queue the loop drains.
         """
+        if os.environ.get("DEEPINFER_RANK_INTAKE", "0") != "1":
+            # off by default (12-08): with the whole AgentX cache-pressure burst inside the prompt engine at once, prefix
+            # loads took every state slot and the strictly ordered prefill scheduler deadlocked (reports/rca_prefill_stall_1208.md);
+            # without the thread the loop reads the inbox itself, about one long prompt per step, as 2a0b1ca does
+            return
         self._intake = queue.SimpleQueue()
         threading.Thread(target=self._read_inbox, name=f"rank-{self._dp_rank}-intake", daemon=True).start()
 
