@@ -320,6 +320,16 @@ class EngineRank:
             if not extra_experts.isdigit():
                 raise ValueError(f"{name_extra_experts}={extra_experts!r} is not a non-negative integer")
             os.environ["DEEPINFER_OVERRIDE_NUM_EXTRA_EXPERTS"] = extra_experts
+        # the prefill step's token budget, per role (12-08, TTFT): a PROMPT rank may compute more tokens per step than
+        # the shared --max-num-batched-tokens; it also sizes that rank's activation memory in the profile run.
+        # COMPLETION ranks keep the flag, so decode (TPOT) is unchanged.
+        max_num_batched_tokens = self._config.max_num_batched_tokens
+        name_batched = f"DEEPINFER_SERVER_{role.upper()}_MAX_NUM_BATCHED_TOKENS"
+        batched = os.environ.get(name_batched)
+        if role != self.ROLE_OFF and batched:
+            if not batched.isdigit() or int(batched) <= 0:
+                raise ValueError(f"{name_batched}={batched!r} is not a positive integer")
+            max_num_batched_tokens = int(batched)
         from _config import create_llm
         from _config import setup_common_env
 
@@ -336,7 +346,7 @@ class EngineRank:
             data_parallel_size=self._config.dp_size,
             max_model_len=self._config.max_model_len,
             max_num_seqs=self._config.max_num_seqs,
-            max_num_batched_tokens=self._config.max_num_batched_tokens,
+            max_num_batched_tokens=max_num_batched_tokens,
             gpu_memory_utilization=self._config.gpu_memory_utilization,
         )
         import numpy as np
