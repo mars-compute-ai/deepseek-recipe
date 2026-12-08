@@ -1025,24 +1025,29 @@ def test_rank_keeps_running_when_an_abort_fails(run_rank) -> None:
 
 
 def test_prompt_rank_takes_an_abort_that_follows_its_add_through_the_intake_queue(run_rank) -> None:
-    """A request cancelled while its add still sits in the intake queue: add and abort reach the loop in one pass, with
-    no engine step between them (the shape of the 12-08 02:45Z crash, where the engine's abort then raised). An abort
-    of a request the rank never saw is dropped."""
+    """A request cancelled while its add still sits in the intake queue (the shape of the 12-08 02:45Z crash, where the
+    engine's abort then raised). With the prompt feeder (F2, catch5) a request aborted while held never reaches the
+    engine; if its add was already fed, the engine aborts it. Either way it ends once, and an abort of a request the
+    rank never saw is dropped. A failing engine abort of a fed request does not end the rank."""
     harness = run_rank(role=EngineRank.ROLE_PROMPT)
     harness.inbox.put(AbortCommand(request_id="ghost"))
     harness.inbox.put(add_command("r1"))
     harness.inbox.put(AbortCommand(request_id="r1"))
-    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r1")
-    deadline = time.monotonic() + 5
-    while "r1" not in harness.engine.list_aborted and time.monotonic() < deadline:
+    harness.inbox.put(add_command("r0"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r0")
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
         time.sleep(0.01)
-    assert harness.engine.list_aborted == ["r1"]
+    is_fed = any(isinstance(e, PrefillEvent) and e.request_id == "r1" for e in harness.list_events)
+    assert harness.engine.list_aborted == (["r1"] if is_fed else [])
+    assert "ghost" not in harness.engine.list_aborted
 
     def failing_abort(request_id):
         raise RuntimeError("block is not allocated")
 
-    harness.engine.abort_request = failing_abort
     harness.inbox.put(add_command("r2"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r2")  # r2 is in the engine
+    harness.engine.abort_request = failing_abort
     harness.inbox.put(AbortCommand(request_id="r2"))
     harness.inbox.put(add_command("r3"))
     harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r3")
