@@ -28,6 +28,7 @@ from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.engine_rank import RankStatus
 from deepinfer_server.engine_rank import TokenEvent
 from deepinfer_server.prefill_balance import PrefillBalancer
+from deepinfer_server.prefill_balance import PrefillPlan
 from deepinfer_server.prefill_balance import PrefixIndex
 
 
@@ -131,7 +132,8 @@ class DeepInferBackend(InferenceBackend):
     With is_pd, two EP groups share the node: prompt_dp_size prompt ranks on the first GPUs,
     config.dp_size completion ranks on the next. A request is prefilled on the prompt rank with
     the fewest prefills in flight, or with prefill_balance "tokens" the fewest prompt tokens left to
-    compute, and decoded on the completion rank holding the fewest requests; Mooncake moves its KV
+    compute, a continuation going back to the rank that prefilled its start unless that rank has more than
+    prefill_affinity_slack_tokens beyond the least loaded one (None: no affinity), and decoded on the completion rank holding the fewest requests; Mooncake moves its KV
     between them. An abort goes to both.
     """
 
@@ -183,6 +185,7 @@ class DeepInferBackend(InferenceBackend):
         prompt_dp_size: int | None = None,
         is_serving_images: bool = False,
         prefill_balance: str = "requests",
+        prefill_affinity_slack_tokens: int | None = PrefillBalancer.AFFINITY_SLACK_TOKENS_DEFAULT,
     ) -> None:
         if prefill_balance not in self.LIST_PREFILL_BALANCES:
             raise ValueError(f"prefill_balance must be one of {self.LIST_PREFILL_BALANCES}, got {prefill_balance!r}")
@@ -228,6 +231,7 @@ class DeepInferBackend(InferenceBackend):
         self._balancer = PrefillBalancer(
             num_ranks=self._prompt_dp_size,
             index=PrefixIndex() if prefill_balance == "tokens" else None,
+            affinity_slack_tokens=prefill_affinity_slack_tokens,
         )
         self._list_flush_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future]] = []
         self._eos_token_id = eos_token_id
@@ -404,17 +408,22 @@ class DeepInferBackend(InferenceBackend):
         prefill_charged = 0
         options = request.inference_options
         is_logprobs = options is not None and bool(options.logprobs)
+        prefill_plan = None
         if self._is_pd:
             # a request that bypasses the prefix cache computes its whole prompt and leaves nothing to hit
-            prefill_charged = (
-                self._balancer.estimate(
+            prefill_plan = (
+                self._balancer.plan(
                     list_token_ids=request.list_token_ids,
                     prompt_tokens=request.prompt_tokens,
                 )
                 if use_prefix_cache
-                else request.prompt_tokens
+                else PrefillPlan(
+                    tokens=request.prompt_tokens,
+                    affinity_rank=None,
+                    list_keys=[],
+                )
             )
-        prefill_estimate = prefill_charged
+            prefill_charged = prefill_plan.tokens
         with self._lock:
             # checked under the lock the failure sweep takes, so a request is either refused here or ended by it
             if self._failure is not None:
@@ -422,8 +431,13 @@ class DeepInferBackend(InferenceBackend):
             dp_rank = min(range(self._config.dp_size), key=lambda rank: self._list_load[rank])
             self._list_load[dp_rank] += 1
             if self._is_pd:
-                prompt_rank = self._balancer.assign(prefill_charged)
+                prompt_rank = self._balancer.assign(prefill_plan)
             self._map_streams[request.request_id] = (loop, events, dp_rank)
+        if prompt_rank is not None and use_prefix_cache:
+            self._balancer.remember(
+                plan=prefill_plan,
+                rank=prompt_rank,
+            )
         completion_inbox = None if prompt_rank is None else self._list_inboxes[self._completion_inbox_offset + dp_rank]
         list_abort_inboxes = (
             [self._list_inboxes[prompt_rank], completion_inbox]
@@ -587,7 +601,10 @@ class DeepInferBackend(InferenceBackend):
                         "logprobs": is_logprobs,
                         "cached_tokens": cached_tokens,
                         # the prompt tokens the prompt rank was chosen for, before its cache hit was known
-                        "prefill_estimate": prefill_estimate if prompt_rank is not None else None,
+                        "prefill_estimate": None if prefill_plan is None else prefill_plan.tokens,
+                        # the prompt rank that prefilled the longest start of the prompt, which it was sent back to
+                        # unless that rank was too busy
+                        "prefill_affinity_rank": None if prefill_plan is None else prefill_plan.affinity_rank,
                         "first_token_seconds": first_token_seconds,
                         "seconds": round(time.monotonic() - dispatch_time, 4),
                         "events": num_tokens,

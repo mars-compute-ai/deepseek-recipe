@@ -31,29 +31,42 @@ def prompt(start: int, length: int) -> list[int]:
 def test_index_hits_the_leading_blocks_it_holds() -> None:
     index = PrefixIndex(block_tokens=BLOCK, max_blocks=100)
     first = prompt(0, 5 * BLOCK + 3)
-    assert index.estimate_hit(first) == 0
-    index.record(first)
+    assert index.look_up(first).hit_tokens == 0
+    index.record(index.keys(first), rank=2)
     assert len(index) == 5, "only full blocks are kept"
-    assert index.estimate_hit(first) == 5 * BLOCK
+    hit = index.look_up(first)
+    assert (hit.hit_tokens, hit.rank, hit.rank_tokens) == (5 * BLOCK, 2, 5 * BLOCK)
     # the next turn: the same start, then new tokens
-    assert index.estimate_hit(first + prompt(1000, 4 * BLOCK)) == 5 * BLOCK
+    assert index.look_up(first + prompt(1000, 4 * BLOCK)).hit_tokens == 5 * BLOCK
     # a change inside block 2 keeps blocks 0 and 1 only, since every block's key covers all before it
     changed = list(first)
     changed[2 * BLOCK + 1] = -1
-    assert index.estimate_hit(changed) == 2 * BLOCK
-    assert index.estimate_hit(prompt(500, 3 * BLOCK)) == 0
+    assert index.look_up(changed).hit_tokens == 2 * BLOCK
+    assert index.look_up(prompt(500, 3 * BLOCK)).hit_tokens == 0
+
+
+def test_answer_blocks_hit_without_a_rank() -> None:
+    index = PrefixIndex(block_tokens=BLOCK, max_blocks=100)
+    turn = prompt(0, 3 * BLOCK)
+    index.record(index.keys(turn), rank=1)
+    # the answer a completion rank writes back extends the prompt's blocks but leaves their rank alone
+    answered = turn + prompt(700, 2 * BLOCK)
+    index.record(index.keys(answered), rank=None)
+    hit = index.look_up(answered + prompt(900, BLOCK))
+    assert (hit.hit_tokens, hit.rank, hit.rank_tokens) == (5 * BLOCK, 1, 3 * BLOCK)
+    assert index.look_up(prompt(5000, 2 * BLOCK)).rank is None
 
 
 def test_index_forgets_the_least_recently_used_blocks() -> None:
     index = PrefixIndex(block_tokens=BLOCK, max_blocks=4)
     old = prompt(0, 2 * BLOCK)
-    index.record(old)
-    index.record(prompt(1000, 2 * BLOCK))
-    assert index.estimate_hit(old) == 2 * BLOCK, "a hit marks the blocks used"
-    index.record(prompt(2000, 2 * BLOCK))
+    index.record(index.keys(old), rank=0)
+    index.record(index.keys(prompt(1000, 2 * BLOCK)), rank=0)
+    assert index.look_up(old).hit_tokens == 2 * BLOCK, "a hit marks the blocks used"
+    index.record(index.keys(prompt(2000, 2 * BLOCK)), rank=0)
     assert len(index) == 4
-    assert index.estimate_hit(old) == 2 * BLOCK
-    assert index.estimate_hit(prompt(1000, 2 * BLOCK)) == 0
+    assert index.look_up(old).hit_tokens == 2 * BLOCK
+    assert index.look_up(prompt(1000, 2 * BLOCK)).hit_tokens == 0
 
 
 def test_index_refuses_empty_sizes() -> None:
@@ -64,14 +77,22 @@ def test_index_refuses_empty_sizes() -> None:
 # 2. the balancer
 
 
+def dispatch(balancer: PrefillBalancer, list_token_ids: list[int]) -> int:
+    plan = balancer.plan(list_token_ids, prompt_tokens=len(list_token_ids))
+    rank = balancer.assign(plan)
+    balancer.remember(plan, rank)
+    return rank
+
+
 def test_tokens_balance_follows_the_tokens_left_to_compute() -> None:
-    balancer = PrefillBalancer(num_ranks=3, index=PrefixIndex(block_tokens=BLOCK))
+    balancer = PrefillBalancer(num_ranks=3, index=PrefixIndex(block_tokens=BLOCK), affinity_slack_tokens=None)
     context = prompt(0, 40 * BLOCK)
     balancer.record_answer(context)
     # a continuation of a cached context costs its new tokens only; a cold prompt costs all of it
-    warm = balancer.estimate(context + prompt(5000, 2 * BLOCK), prompt_tokens=42 * BLOCK)
-    cold = balancer.estimate(prompt(9000, 20 * BLOCK), prompt_tokens=20 * BLOCK)
-    assert (warm, cold) == (2 * BLOCK, 20 * BLOCK)
+    warm = balancer.plan(context + prompt(5000, 2 * BLOCK), prompt_tokens=42 * BLOCK)
+    cold = balancer.plan(prompt(9000, 20 * BLOCK), prompt_tokens=20 * BLOCK)
+    assert (warm.tokens, cold.tokens) == (2 * BLOCK, 20 * BLOCK)
+    assert warm.affinity_rank is None, "an answer's blocks name no prompt rank"
     assert balancer.assign(cold) == 0
     assert balancer.assign(warm) == 1
     # rank 2 is empty, then rank 1 holds the fewest tokens though it holds a request as rank 2 now does
@@ -79,20 +100,48 @@ def test_tokens_balance_follows_the_tokens_left_to_compute() -> None:
     assert balancer.assign(warm) == 1
     assert balancer.list_tokens == [20 * BLOCK, 4 * BLOCK, 2 * BLOCK]
     # the engine's own count replaces the estimate, and the end of the prefill releases it
-    charged = balancer.correct(rank=0, charged=cold, prompt_tokens=20 * BLOCK, cached_tokens=18 * BLOCK)
+    charged = balancer.correct(rank=0, charged=cold.tokens, prompt_tokens=20 * BLOCK, cached_tokens=18 * BLOCK)
     assert charged == 2 * BLOCK
     assert balancer.list_tokens == [2 * BLOCK, 4 * BLOCK, 2 * BLOCK]
     balancer.release(rank=0, charged=charged)
     assert balancer.list_tokens[0] == 0 and balancer.list_requests == [0, 2, 1]
 
 
+def test_a_continuation_goes_back_to_its_rank_until_it_is_overloaded() -> None:
+    balancer = PrefillBalancer(num_ranks=2, index=PrefixIndex(block_tokens=BLOCK), affinity_slack_tokens=10 * BLOCK)
+    session = prompt(0, 10 * BLOCK)
+    assert dispatch(balancer, session) == 0
+    # the next turn goes back to rank 0 though rank 1 is idle: rank 0 holds 10 blocks, within the slack
+    assert dispatch(balancer, session + prompt(3000, 2 * BLOCK)) == 0
+    assert balancer.list_tokens == [12 * BLOCK, 0]
+    # past the slack it goes to the least loaded rank, which then holds its start
+    longer = session + prompt(3000, 2 * BLOCK) + prompt(4000, BLOCK)
+    assert dispatch(balancer, longer) == 1
+    assert balancer.plan(longer + prompt(6000, BLOCK), prompt_tokens=1).affinity_rank == 1
+    # a second session starts where the tokens are fewest
+    assert dispatch(balancer, prompt(20000, 2 * BLOCK)) == 1
+
+
+def test_affinity_off_balances_tokens_only() -> None:
+    balancer = PrefillBalancer(num_ranks=2, index=PrefixIndex(block_tokens=BLOCK), affinity_slack_tokens=None)
+    session = prompt(0, 10 * BLOCK)
+    assert dispatch(balancer, session) == 0
+    assert dispatch(balancer, session + prompt(3000, 2 * BLOCK)) == 1
+
+
 def test_requests_balance_counts_prefills_only() -> None:
     balancer = PrefillBalancer(num_ranks=2, index=None)
     long_prompt = prompt(0, 64 * BLOCK)
-    assert balancer.estimate(long_prompt, prompt_tokens=len(long_prompt)) == len(long_prompt)
-    assert balancer.assign(len(long_prompt)) == 0
-    assert balancer.assign(1) == 1
-    assert balancer.assign(1) == 0, "the fewest prefills, whatever their tokens"
+    plan = balancer.plan(long_prompt, prompt_tokens=len(long_prompt))
+    assert (plan.tokens, plan.affinity_rank) == (len(long_prompt), None)
+    assert balancer.assign(plan) == 0
+    assert balancer.assign(balancer.plan([1], prompt_tokens=1)) == 1
+    assert balancer.assign(balancer.plan([1], prompt_tokens=1)) == 0, "the fewest prefills, whatever their tokens"
+
+
+def test_balancer_refuses_a_negative_slack() -> None:
+    with pytest.raises(ValueError):
+        PrefillBalancer(num_ranks=2, index=None, affinity_slack_tokens=-1)
 
 
 # 3. the backend under P/D
