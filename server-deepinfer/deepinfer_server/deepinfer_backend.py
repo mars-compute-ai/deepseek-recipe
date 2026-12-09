@@ -572,7 +572,11 @@ class DeepInferBackend(InferenceBackend):
                 and use_prefix_cache
                 and request.is_answer_kept
             ):
-                self._balancer.record_answer(list(request.list_token_ids) + list_output_ids)
+                self._balancer.record_answer(
+                    request.list_token_ids,
+                    list_output_ids,
+                    prefill_plan.list_keys,
+                )
             yield InferenceChunk.finish(
                 finish_reason=InferenceFinishReason.Length if is_length else InferenceFinishReason.Stop,
             )

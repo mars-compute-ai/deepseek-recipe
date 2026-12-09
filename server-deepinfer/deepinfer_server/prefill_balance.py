@@ -1,8 +1,8 @@
+import array
 import hashlib
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass
-import numpy as np
 
 
 @dataclass(frozen=True)
@@ -106,19 +106,39 @@ class PrefixIndex:
         Returns:
             one key per full block
         """
-        num_blocks = len(list_token_ids) // self._block_tokens
+        return self.keys_after([], list_token_ids)
+
+    def keys_after(self, list_known_keys: Sequence[bytes], list_tail_ids: Sequence[int]) -> list[bytes]:
+        """The keys of a sequence whose leading full blocks are already hashed, hashing only the tokens after them.
+
+        A prompt's keys hashed when it arrived serve again when its answer is recorded, so the long prompt of an
+        agent turn is converted and hashed once, on the event loop every stream shares.
+
+        Args:
+            list_known_keys: the keys of the sequence's leading full blocks
+            list_tail_ids: the sequence's tokens after those blocks
+
+        Returns:
+            the known keys, then one key per full block of the tail
+        """
+        list_keys = list(list_known_keys)
+        num_blocks = len(list_tail_ids) // self._block_tokens
         if num_blocks == 0:
-            return []
-        data = np.asarray(list_token_ids[: num_blocks * self._block_tokens], dtype=np.int32).tobytes()
+            return list_keys
+        # int32 bytes, as the keys have always been hashed; array converts a list faster than numpy
+        data = array.array("i", list_tail_ids[: num_blocks * self._block_tokens]).tobytes()
         block_bytes = self._block_tokens * 4
-        list_keys = []
-        key = b""
+        key = list_keys[-1] if list_keys else b""
         for block_index in range(num_blocks):
             hasher = hashlib.blake2b(key, digest_size=self.DIGEST_BYTES)
             hasher.update(data[block_index * block_bytes : (block_index + 1) * block_bytes])
             key = hasher.digest()
             list_keys.append(key)
         return list_keys
+
+    @property
+    def block_tokens(self) -> int:
+        return self._block_tokens
 
 
 @dataclass(frozen=True)
@@ -264,14 +284,25 @@ class PrefillBalancer:
         self._list_tokens[rank] -= charged
         self._list_requests[rank] -= 1
 
-    def record_answer(self, list_token_ids: Sequence[int]) -> None:
+    def record_answer(
+        self,
+        list_prompt_ids: Sequence[int],
+        list_output_ids: Sequence[int],
+        list_prompt_keys: Sequence[bytes] = (),
+    ) -> None:
         """Remember a prompt with the answer the cache writes back, which the next turn's prompt starts with.
 
         Args:
-            list_token_ids: the prompt followed by the answer's tokens
+            list_prompt_ids: the prompt
+            list_output_ids: the answer's tokens
+            list_prompt_keys: the keys of the prompt's leading full blocks, from its plan, which are not hashed again
         """
         if self._index is not None:
+            num_known_tokens = len(list_prompt_keys) * self._index.block_tokens
             self._index.record(
-                list_keys=self._index.keys(list_token_ids),
+                list_keys=self._index.keys_after(
+                    list_prompt_keys,
+                    list(list_prompt_ids[num_known_tokens:]) + list(list_output_ids),
+                ),
                 rank=None,
             )
