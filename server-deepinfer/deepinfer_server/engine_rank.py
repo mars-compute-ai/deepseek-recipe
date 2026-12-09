@@ -104,10 +104,13 @@ class PrefillEvent:
     Attributes:
         request_id: the service's request id
         cached_tokens: the prompt tokens loaded from the prefix cache, 0 on a miss
+        local_hit_tokens: the part of cached_tokens the prompt rank copied from the blocks it kept from an earlier
+            prompt instead of loading it from the shared store; 0 for an engine that keeps none
     """
 
     request_id: str
     cached_tokens: int
+    local_hit_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -433,6 +436,7 @@ class EngineRank:
                 PrefillEvent(
                     request_id=command.request_id,
                     cached_tokens=seq.cached_hit_tokens,
+                    local_hit_tokens=self._take_local_hit_tokens(engine, command.request_id),
                 )
             )
 
@@ -542,6 +546,13 @@ class EngineRank:
             set_logprobs.difference_update(set_handed_off)
             if list_events:
                 self._outbox.put(list(list_events))
+
+    @staticmethod
+    def _take_local_hit_tokens(engine: object, request_id: str) -> int:
+        """The prompt tokens of a request's cache hit its rank kept on the GPU; read once, as the engine drops it then."""
+        prefix_cache = getattr(engine, "prefix_cache", None)
+        take = getattr(prefix_cache, "take_local_hit_tokens", None)
+        return 0 if take is None else int(take(request_id))
 
     def _warn(self, what: str, detail: str) -> None:
         """A WARNING for one request's failure, on stderr (the container log), with the request id in `what`."""

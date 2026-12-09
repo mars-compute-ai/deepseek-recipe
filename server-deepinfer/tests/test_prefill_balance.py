@@ -4,6 +4,7 @@ deployment rank 0 prefilled 26k tokens a step and rank 1 2.6k, every rank waitin
 import asyncio
 import multiprocessing
 import time
+from types import SimpleNamespace
 import pytest
 from deepinfer_server import deepinfer_backend
 from deepinfer_server.backend import GenerationRequest
@@ -231,3 +232,25 @@ def test_prompt_ranks_take_the_tokens_left_to_compute(backend: DeepInferBackend)
     else:
         assert list_requests == [1, 3] and list_tokens == [1000, 900]
     assert backend._balancer.list_tokens == [0, 0] and backend._balancer.list_requests == [0, 0]
+
+
+# 4. the local part of a cache hit (1b02675b's v11: a prompt rank keeps the blocks of the prompts it prefilled)
+
+
+class _KeptBlocks:
+    def __init__(self, map_tokens: dict[str, int]) -> None:
+        self._map_tokens = map_tokens
+
+    def take_local_hit_tokens(self, request_id: str) -> int:
+        return self._map_tokens.pop(request_id, 0)
+
+
+def test_local_hit_tokens_are_read_once_and_zero_without_kept_blocks() -> None:
+    engine = SimpleNamespace(prefix_cache=_KeptBlocks({"turn2": 9 * 128}))
+    assert EngineRank._take_local_hit_tokens(engine, "turn2") == 9 * 128
+    assert EngineRank._take_local_hit_tokens(engine, "turn2") == 0, "the engine hands the count out once"
+    # an engine without the prefix cache, or one that keeps no blocks
+    assert EngineRank._take_local_hit_tokens(SimpleNamespace(prefix_cache=None), "turn2") == 0
+    assert EngineRank._take_local_hit_tokens(SimpleNamespace(prefix_cache=object()), "turn2") == 0
+    assert EngineRank._take_local_hit_tokens(object(), "turn2") == 0
+    assert PrefillEvent(request_id="r", cached_tokens=5).local_hit_tokens == 0

@@ -467,6 +467,7 @@ class DeepInferBackend(InferenceBackend):
         num_tokens = 0
         finish_reason = "aborted"
         cached_tokens = 0
+        local_hit_tokens = 0
         engine_prompt_tokens = None
         list_output_ids = []
         try:
@@ -489,6 +490,7 @@ class DeepInferBackend(InferenceBackend):
             event = await next_event()
             if isinstance(event, PrefillEvent):
                 cached_tokens = event.cached_tokens
+                local_hit_tokens = event.local_hit_tokens
                 if prompt_rank is not None:
                     with self._lock:
                         prefill_charged = self._balancer.correct(
@@ -605,6 +607,8 @@ class DeepInferBackend(InferenceBackend):
                         # the prompt rank that prefilled the longest start of the prompt, which it was sent back to
                         # unless that rank was too busy
                         "prefill_affinity_rank": None if prefill_plan is None else prefill_plan.affinity_rank,
+                        # the part of cached_tokens the prompt rank copied from the blocks it kept, not loaded
+                        "local_hit_tokens": local_hit_tokens,
                         "first_token_seconds": first_token_seconds,
                         "seconds": round(time.monotonic() - dispatch_time, 4),
                         "events": num_tokens,

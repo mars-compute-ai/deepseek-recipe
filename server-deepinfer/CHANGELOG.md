@@ -9,6 +9,19 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Added
 
+- **Prompt ranks share the prefill by tokens, and a session returns to its rank.** With
+  `--prefill-balance tokens` (or `DEEPINFER_SERVER_PREFILL_BALANCE=tokens`) a request goes to the prompt rank with the
+  fewest prompt tokens left to compute instead of the fewest requests, its cache hit estimated from the prompts and
+  kept answers the service already sent and corrected once the rank reports it. A request continuing a prompt goes
+  back to the rank that prefilled it, which may still hold its start, unless that rank has more than
+  `--prefill-affinity-slack-tokens` (default 32768, `DEEPINFER_SERVER_PREFILL_AFFINITY_SLACK_TOKENS`; -1 turns it off)
+  beyond the least loaded rank. The prompt ranks step together, so a burst that lands on one of them held the others
+  idle: on the AgentX deployment one prompt rank or more idled in 90% of the logged prefill steps. The default stays
+  `requests`.
+- The access log adds `prefill_estimate` (the tokens the rank was chosen for), `prefill_affinity_rank` and
+  `local_hit_tokens` (the part of `cached_tokens` the prompt rank copied from blocks it kept, 0 for an engine that
+  keeps none).
+- The image's entrypoint takes `DEEPINFER_SERVER_LAYOUT=p4d4` (4 prompt + 4 decode ranks).
 - **A failed cancel no longer takes the rank down.** An error the engine raises while a request is being cancelled
   is logged, and the rank keeps serving its other requests.
 - **An engine error while a request is being added fails that request alone.** Any exception the engine raises in
