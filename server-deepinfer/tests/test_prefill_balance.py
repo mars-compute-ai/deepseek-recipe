@@ -58,6 +58,16 @@ def test_answer_blocks_hit_without_a_rank() -> None:
     assert index.look_up(prompt(5000, 2 * BLOCK)).rank is None
 
 
+def test_keys_after_known_blocks_match_the_whole_sequence() -> None:
+    index = PrefixIndex(block_tokens=BLOCK)
+    # a prompt that ends inside a block, then its answer: the answer's record hashes only what follows the known keys
+    prompt_ids = prompt(0, 5 * BLOCK + 3)
+    answer_ids = prompt(700, 2 * BLOCK + 5)
+    known = index.keys(prompt_ids)
+    assert index.keys_after(known, prompt_ids[5 * BLOCK :] + answer_ids) == index.keys(prompt_ids + answer_ids)
+    assert index.keys_after(known[:2], prompt_ids[2 * BLOCK :]) == known
+
+
 def test_index_forgets_the_least_recently_used_blocks() -> None:
     index = PrefixIndex(block_tokens=BLOCK, max_blocks=4)
     old = prompt(0, 2 * BLOCK)
@@ -88,7 +98,7 @@ def dispatch(balancer: PrefillBalancer, list_token_ids: list[int]) -> int:
 def test_tokens_balance_follows_the_tokens_left_to_compute() -> None:
     balancer = PrefillBalancer(num_ranks=3, index=PrefixIndex(block_tokens=BLOCK), affinity_slack_tokens=None)
     context = prompt(0, 40 * BLOCK)
-    balancer.record_answer(context)
+    balancer.record_answer(context[:30 * BLOCK], context[30 * BLOCK :])
     # a continuation of a cached context costs its new tokens only; a cold prompt costs all of it
     warm = balancer.plan(context + prompt(5000, 2 * BLOCK), prompt_tokens=42 * BLOCK)
     cold = balancer.plan(prompt(9000, 20 * BLOCK), prompt_tokens=20 * BLOCK)
