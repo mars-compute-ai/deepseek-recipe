@@ -117,6 +117,16 @@ def main() -> None:
         default=os.environ.get("DEEPINFER_SERVER_SERVE_IMAGES") == "1",
         help="send image inputs to the prompt ranks' vision encoder (default: DEEPINFER_SERVER_SERVE_IMAGES=1); off, image requests get a 400",
     )
+    parser.add_argument(
+        "--prefill-balance",
+        choices=list(DeepInferBackend.LIST_PREFILL_BALANCES),
+        default=os.environ.get("DEEPINFER_SERVER_PREFILL_BALANCE", "requests"),
+        help=(
+            "with --pd, the prompt rank a request goes to: the fewest prefills in flight (requests, the default), or "
+            "the fewest prompt tokens left to compute, its cache hit estimated from the prompts already sent "
+            "(tokens); default from DEEPINFER_SERVER_PREFILL_BALANCE"
+        ),
+    )
     parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
     parser.add_argument(
@@ -213,6 +223,7 @@ def main() -> None:
             is_pd=args.pd,
             prompt_dp_size=args.prompt_dp_size,
             is_serving_images=args.serve_images,
+            prefill_balance=args.prefill_balance,
             warmup=None
             if args.skip_warmup
             else WarmupConfig(
