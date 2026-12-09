@@ -1,5 +1,6 @@
 # DeepSeek-V4.1-Flash-1017 on DeepInfer, @HARDWARE@. Default layout 3P+5D (prompt EP3DP3 on GPUs 0-2, completion
-# EP5DP5 on GPUs 3-7); DEEPINFER_SERVER_LAYOUT=p2d6 switches to 2P+6D (EP2DP2 on GPUs 0-1, EP6DP6 on GPUs 2-7).
+# EP5DP5 on GPUs 3-7); DEEPINFER_SERVER_LAYOUT=p2d6 switches to 2P+6D (EP2DP2 on GPUs 0-1, EP6DP6 on GPUs 2-7),
+# p4d4 to 4P+4D (EP4DP4 on GPUs 0-3, EP4DP4 on GPUs 4-7).
 # Written by render.py from Dockerfile.in, common.env and @HARDWARE_ENV@; edit those, not this file.
 # Every variable of the launch is an ENV below. The entrypoint adds the layout's two sizes, the deployment
 # name and the GPU memory share. `docker run` adds only the GPUs, the read-only mounts of the weights and the
