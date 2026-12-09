@@ -48,7 +48,9 @@ docker run -d --name dsv41flash --gpus all --network host --ipc host --privilege
 On a node whose Docker selects GPUs through CDI (`--gpus all` fails with "could not select device driver"), write
 `--device nvidia.com/gpu=all` instead of `--gpus all`.
 
-The default layout is 3P+5D; `-e DEEPINFER_SERVER_LAYOUT=p2d6` switches to 2P+6D:
+The default layout is 3P+5D; `-e DEEPINFER_SERVER_LAYOUT=p2d6` switches to 2P+6D and `p4d4` to 4P+4D. With
+4P+4D each completion GPU holds 97 expert slots instead of 77 (385 rounded up to a multiple of 4), so its KV
+pool is smaller than under 3P+5D:
 
 ```sh
 docker run -d --name dsv41flash --gpus all --network host --ipc host --privileged --ulimit memlock=-1 \
