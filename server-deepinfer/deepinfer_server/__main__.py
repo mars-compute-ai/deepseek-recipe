@@ -10,6 +10,7 @@ from deepinfer_server.backend import MockBackend
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.deepinfer_backend import WarmupConfig
 from deepinfer_server.engine_rank import RankConfig
+from deepinfer_server.prefill_balance import PrefillBalancer
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
 
@@ -127,6 +128,22 @@ def main() -> None:
             "(tokens); default from DEEPINFER_SERVER_PREFILL_BALANCE"
         ),
     )
+    parser.add_argument(
+        "--prefill-affinity-slack-tokens",
+        type=int,
+        default=int(
+            os.environ.get(
+                "DEEPINFER_SERVER_PREFILL_AFFINITY_SLACK_TOKENS",
+                PrefillBalancer.AFFINITY_SLACK_TOKENS_DEFAULT,
+            )
+        ),
+        help=(
+            "with --prefill-balance tokens, a request continuing a prompt goes back to the prompt rank that prefilled "
+            "it unless that rank has more than this many prompt tokens to compute beyond the least loaded rank; "
+            f"-1 turns the affinity off (default {PrefillBalancer.AFFINITY_SLACK_TOKENS_DEFAULT}, or "
+            "DEEPINFER_SERVER_PREFILL_AFFINITY_SLACK_TOKENS)"
+        ),
+    )
     parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
     parser.add_argument(
@@ -224,6 +241,7 @@ def main() -> None:
             prompt_dp_size=args.prompt_dp_size,
             is_serving_images=args.serve_images,
             prefill_balance=args.prefill_balance,
+            prefill_affinity_slack_tokens=None if args.prefill_affinity_slack_tokens < 0 else args.prefill_affinity_slack_tokens,
             warmup=None
             if args.skip_warmup
             else WarmupConfig(

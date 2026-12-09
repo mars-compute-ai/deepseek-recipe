@@ -1,16 +1,38 @@
 import hashlib
 from collections import OrderedDict
 from collections.abc import Sequence
+from dataclasses import dataclass
 import numpy as np
 
 
+@dataclass(frozen=True)
+class PrefixHit:
+    """What the index knows of a prompt's start.
+
+    Attributes:
+        hit_tokens: the leading prompt tokens of the blocks the index holds, a multiple of the block size
+        rank: the prompt rank that last prefilled the deepest hit block a prompt rank prefilled; None when every hit
+            block came from an answer written back, or nothing hit
+        rank_tokens: the leading prompt tokens up to and including that block, 0 without a rank
+        list_keys: the key of every full block of the prompt, in order
+    """
+
+    hit_tokens: int
+    rank: int | None
+    rank_tokens: int
+    list_keys: list[bytes]
+
+
 class PrefixIndex:
-    """The leading prompt tokens a new request likely finds in the shared prefix cache.
+    """The leading prompt tokens a new request likely finds in the shared prefix cache, and the prompt rank that
+    prefilled them.
 
     The service sees every prompt it sends and every answer it writes back, so it can tell, before any rank looks up
     the cache, how much of a new prompt continues one of them. Prompts are cut into blocks, each keyed by the hash of
-    everything up to its end; a new prompt hits as many leading blocks as the index holds. The index keeps the most
-    recently used blocks only, so it forgets what the cache has likely evicted too.
+    everything up to its end; a new prompt hits as many leading blocks as the index holds. A block a prompt rank
+    prefilled remembers that rank, which may still hold it; an answer's blocks come from a completion rank through the
+    shared store and name none. The index keeps the most recently used blocks only, so it forgets what the cache has
+    likely evicted too.
     """
 
     BLOCK_TOKENS_DEFAULT = 1024
@@ -26,42 +48,64 @@ class PrefixIndex:
             raise ValueError(f"a prefix index needs positive sizes, got block_tokens {block_tokens}, max_blocks {max_blocks}")
         self._block_tokens = block_tokens
         self._max_blocks = max_blocks
-        self._map_blocks: OrderedDict[bytes, None] = OrderedDict()
+        # block key -> the prompt rank that last prefilled the block, None for a block only an answer wrote
+        self._map_blocks: OrderedDict[bytes, int | None] = OrderedDict()
 
     def __len__(self) -> int:
         return len(self._map_blocks)
 
-    def estimate_hit(self, list_token_ids: Sequence[int]) -> int:
-        """The prompt tokens of the leading blocks the index holds.
+    def look_up(self, list_token_ids: Sequence[int]) -> PrefixHit:
+        """The blocks of a prompt's start the index holds.
 
         Args:
             list_token_ids: the prompt
 
         Returns:
-            a multiple of the block size, at most the prompt's length
+            the hit, with the keys to record the prompt by once its rank is chosen
         """
+        list_keys = self.keys(list_token_ids)
         num_hit_blocks = 0
-        for key in self._keys(list_token_ids):
+        rank = None
+        num_rank_blocks = 0
+        for key in list_keys:
             if key not in self._map_blocks:
                 break
             self._map_blocks.move_to_end(key)
             num_hit_blocks += 1
-        return num_hit_blocks * self._block_tokens
+            if self._map_blocks[key] is not None:
+                rank = self._map_blocks[key]
+                num_rank_blocks = num_hit_blocks
+        return PrefixHit(
+            hit_tokens=num_hit_blocks * self._block_tokens,
+            rank=rank,
+            rank_tokens=num_rank_blocks * self._block_tokens,
+            list_keys=list_keys,
+        )
 
-    def record(self, list_token_ids: Sequence[int]) -> None:
-        """Remember every full block of a sequence the cache will hold: a prompt, or a prompt with its kept answer.
+    def record(self, list_keys: Sequence[bytes], rank: int | None) -> None:
+        """Remember the blocks of a sequence the cache will hold.
 
         Args:
-            list_token_ids: the sequence
+            list_keys: the sequence's block keys, from keys or look_up
+            rank: the prompt rank that prefills it; None for a prompt with its answer, which a completion rank writes
+                back and which leaves the rank of a block a prompt rank prefilled as it was
         """
-        for key in self._keys(list_token_ids):
-            self._map_blocks[key] = None
+        for key in list_keys:
+            if rank is not None or key not in self._map_blocks:
+                self._map_blocks[key] = rank
             self._map_blocks.move_to_end(key)
         while len(self._map_blocks) > self._max_blocks:
             self._map_blocks.popitem(last=False)
 
-    def _keys(self, list_token_ids: Sequence[int]) -> list[bytes]:
-        """The chained hash of every full block, in order."""
+    def keys(self, list_token_ids: Sequence[int]) -> list[bytes]:
+        """The chained hash of every full block of a sequence, in order.
+
+        Args:
+            list_token_ids: the sequence
+
+        Returns:
+            one key per full block
+        """
         num_blocks = len(list_token_ids) // self._block_tokens
         if num_blocks == 0:
             return []
@@ -77,21 +121,45 @@ class PrefixIndex:
         return list_keys
 
 
+@dataclass(frozen=True)
+class PrefillPlan:
+    """A request's prefill as the balancer sees it before choosing its rank.
+
+    Attributes:
+        tokens: the prompt tokens it will likely compute after its cache hit, at least 1
+        affinity_rank: the prompt rank that prefilled the longest start of it, which may still hold that start; None
+            without one
+        list_keys: its prompt's block keys, empty without an index
+    """
+
+    tokens: int
+    affinity_rank: int | None
+    list_keys: list[bytes]
+
+
 class PrefillBalancer:
     """Chooses the prompt rank of each request, by the prompt tokens every rank still has to compute or by its prefills.
 
     The prompt ranks step together as one EP group, so the rank with the most tokens to prefill sets every rank's
     step. A request's tokens to compute are estimated from the prefix index when it is dispatched, corrected to the
-    engine's own count once the rank has looked up the cache, and released when its prefill ends. Without an index
-    the rank with the fewest prefills in flight is chosen, as the service did before it counted tokens.
+    engine's own count once the rank has looked up the cache, and released when its prefill ends. A request that
+    continues a prompt goes back to the rank that prefilled it, which may hold its start without loading it, unless
+    that rank has more than affinity_slack_tokens to compute beyond the least loaded rank. Without an index the rank
+    with the fewest prefills in flight is chosen, as the service did before it counted tokens.
     """
+
+    AFFINITY_SLACK_TOKENS_DEFAULT = 32768
 
     def __init__(
         self,
         num_ranks: int,
         index: PrefixIndex | None,
+        affinity_slack_tokens: int | None = AFFINITY_SLACK_TOKENS_DEFAULT,
     ) -> None:
+        if affinity_slack_tokens is not None and affinity_slack_tokens < 0:
+            raise ValueError(f"affinity_slack_tokens must be at least 0, got {affinity_slack_tokens}")
         self._index = index
+        self._affinity_slack_tokens = affinity_slack_tokens
         self._list_tokens = [0] * num_ranks
         self._list_requests = [0] * num_ranks
 
@@ -105,27 +173,34 @@ class PrefillBalancer:
         """The prefills each rank has in flight."""
         return list(self._list_requests)
 
-    def estimate(self, list_token_ids: Sequence[int], prompt_tokens: int) -> int:
-        """The prompt tokens a request will likely compute after its cache hit, and remember its prompt.
+    def plan(self, list_token_ids: Sequence[int], prompt_tokens: int) -> PrefillPlan:
+        """Estimate a request's prefill from the index.
 
         Args:
             list_token_ids: the prompt as the model reads it
             prompt_tokens: the prompt length counted for usage, image tokens included
 
         Returns:
-            the estimate, at least 1; the whole prompt without an index
+            the plan; without an index, the whole prompt and no affinity
         """
         if self._index is None:
-            return prompt_tokens
-        tokens = max(1, prompt_tokens - self._index.estimate_hit(list_token_ids))
-        self._index.record(list_token_ids)
-        return tokens
+            return PrefillPlan(
+                tokens=prompt_tokens,
+                affinity_rank=None,
+                list_keys=[],
+            )
+        hit = self._index.look_up(list_token_ids)
+        return PrefillPlan(
+            tokens=max(1, prompt_tokens - hit.hit_tokens),
+            affinity_rank=hit.rank if self._affinity_slack_tokens is not None else None,
+            list_keys=hit.list_keys,
+        )
 
-    def assign(self, tokens: int) -> int:
+    def assign(self, plan: PrefillPlan) -> int:
         """Choose a request's prompt rank and charge it the request's tokens to compute.
 
         Args:
-            tokens: the request's estimate
+            plan: the request's plan
 
         Returns:
             the rank
@@ -140,9 +215,28 @@ class PrefillBalancer:
                 range(len(self._list_tokens)),
                 key=lambda candidate: (self._list_tokens[candidate], self._list_requests[candidate]),
             )
-        self._list_tokens[rank] += tokens
+            if (
+                plan.affinity_rank is not None
+                and plan.affinity_rank < len(self._list_tokens)
+                and self._list_tokens[plan.affinity_rank] <= self._list_tokens[rank] + self._affinity_slack_tokens
+            ):
+                rank = plan.affinity_rank
+        self._list_tokens[rank] += plan.tokens
         self._list_requests[rank] += 1
         return rank
+
+    def remember(self, plan: PrefillPlan, rank: int) -> None:
+        """Record that a rank prefills the request's prompt.
+
+        Args:
+            plan: the request's plan
+            rank: the rank assign chose
+        """
+        if self._index is not None:
+            self._index.record(
+                list_keys=plan.list_keys,
+                rank=rank,
+            )
 
     def correct(self, rank: int, charged: int, prompt_tokens: int, cached_tokens: int) -> int:
         """Replace a request's estimate with the tokens its rank will compute after its cache hit.
@@ -177,4 +271,7 @@ class PrefillBalancer:
             list_token_ids: the prompt followed by the answer's tokens
         """
         if self._index is not None:
-            self._index.record(list_token_ids)
+            self._index.record(
+                list_keys=self._index.keys(list_token_ids),
+                rank=None,
+            )
