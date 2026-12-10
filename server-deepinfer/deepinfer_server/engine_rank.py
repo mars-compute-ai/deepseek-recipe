@@ -1,6 +1,7 @@
 import os
 import queue
 import sys
+import threading
 import traceback
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
@@ -103,10 +104,13 @@ class PrefillEvent:
     Attributes:
         request_id: the service's request id
         cached_tokens: the prompt tokens loaded from the prefix cache, 0 on a miss
+        local_hit_tokens: the part of cached_tokens the prompt rank copied from the blocks it kept from an earlier
+            prompt instead of loading it from the shared store; 0 for an engine that keeps none
     """
 
     request_id: str
     cached_tokens: int
+    local_hit_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -178,6 +182,50 @@ class RankStatus:
     accepts_image_tokens: bool = False
 
 
+@dataclass(frozen=True)
+class _IntakeFailure:
+    """Put on the in-process queue by the intake thread when the inbox fails."""
+
+    detail: str
+
+
+class PromptFeeder:
+    """F2 (12-08): a prompt rank's adds wait here, in order, and reach the engine only while fewer than `cap` requests
+    wait in it.
+
+    With the intake thread, a burst reaches the rank at once. Given to the engine whole, its prefix loads took every
+    state slot and the strictly ordered prefill scheduler deadlocked (reports/rca_prefill_stall_1208.md); without the
+    thread the rank took in about one request per step and every request queued ~24 s in the inbox pipe
+    (reports/ttft_diag_393_1m4_1208.md). Here the inbox is read at once but fed to the engine in bounded steps.
+    """
+
+    def __init__(self, cap: int, max_add_tokens: int) -> None:
+        self.cap = cap
+        self.max_add_tokens = max_add_tokens
+        self._held: dict[str, AddCommand] = {}  # in arrival order
+
+    def __len__(self) -> int:
+        return len(self._held)
+
+    def hold(self, command: AddCommand) -> None:
+        self._held[command.request_id] = command
+
+    def drop(self, request_id: str) -> bool:
+        """Forget a held request (aborted before it reached the engine); False if it is not held."""
+        return self._held.pop(request_id, None) is not None
+
+    def take(self, num_waiting: int) -> list:
+        """The held adds to give the engine this step, oldest first: while fewer than cap wait in it, and up to
+        max_add_tokens prompt tokens (at least one add, and the one that crosses it is kept)."""
+        list_take = []
+        num_tokens = 0
+        while self._held and num_waiting + len(list_take) < self.cap and num_tokens < self.max_add_tokens:
+            command = self._held.pop(next(iter(self._held)))
+            list_take.append(command)
+            num_tokens += len(command.list_token_ids)
+        return list_take
+
+
 class EngineRank:
     """The loop of one data-parallel rank: take commands, step the engine, report tokens.
 
@@ -196,6 +244,13 @@ class EngineRank:
     STATE_READY = "ready"
     STATE_FAILED = "failed"
     COMMAND_BATCH_MAX = 256
+    # a prompt rank's adds each load the request's cached prefix from Mooncake (about 0.1 s for 100k tokens) before
+    # the next step, and its peer prompt ranks wait for that step: a step takes adds up to this many prompt tokens
+    # (about 1 s of loads), at least one, so a burst of long prompts does not hold the step for tens of seconds
+    PROMPT_ADD_TOKENS_PER_STEP = 1 << 20
+    # F2: with the intake thread, at most this many requests wait inside a prompt engine; the rest wait in the rank's
+    # PromptFeeder. DEEPINFER_PROMPT_WAITING_CAP overrides it, 0 turns the feeder off.
+    PROMPT_WAITING_CAP = 64
     # ends a rank reports itself, for requests the engine refused, dropped or aborted without an output of its own
     FINISH_ADD_REFUSED = "ADD_REFUSED"
     FINISH_ENGINE_ABORTED = "ENGINE_ABORTED"
@@ -211,6 +266,8 @@ class EngineRank:
         self._dp_rank = dp_rank
         self._inbox = inbox
         self._outbox = outbox
+        # commands the intake thread has read off the inbox, in order; None until the loop starts it
+        self._intake: queue.SimpleQueue | None = None
 
     @staticmethod
     def main(
@@ -266,6 +323,16 @@ class EngineRank:
             if not extra_experts.isdigit():
                 raise ValueError(f"{name_extra_experts}={extra_experts!r} is not a non-negative integer")
             os.environ["DEEPINFER_OVERRIDE_NUM_EXTRA_EXPERTS"] = extra_experts
+        # the prefill step's token budget, per role (12-08, TTFT): a PROMPT rank may compute more tokens per step than
+        # the shared --max-num-batched-tokens; it also sizes that rank's activation memory in the profile run.
+        # COMPLETION ranks keep the flag, so decode (TPOT) is unchanged.
+        max_num_batched_tokens = self._config.max_num_batched_tokens
+        name_batched = f"DEEPINFER_SERVER_{role.upper()}_MAX_NUM_BATCHED_TOKENS"
+        batched = os.environ.get(name_batched)
+        if role != self.ROLE_OFF and batched:
+            if not batched.isdigit() or int(batched) <= 0:
+                raise ValueError(f"{name_batched}={batched!r} is not a positive integer")
+            max_num_batched_tokens = int(batched)
         from _config import create_llm
         from _config import setup_common_env
 
@@ -282,7 +349,7 @@ class EngineRank:
             data_parallel_size=self._config.dp_size,
             max_model_len=self._config.max_model_len,
             max_num_seqs=self._config.max_num_seqs,
-            max_num_batched_tokens=self._config.max_num_batched_tokens,
+            max_num_batched_tokens=max_num_batched_tokens,
             gpu_memory_utilization=self._config.gpu_memory_utilization,
         )
         import numpy as np
@@ -319,14 +386,73 @@ class EngineRank:
 
         # the engine calls self.abort_request, so the instance attribute sees its own aborts as well as the rank's
         engine.abort_request = abort_request
+        self._start_intake()
+        cap = int(os.environ.get("DEEPINFER_PROMPT_WAITING_CAP", str(self.PROMPT_WAITING_CAP)))
+        feeder = PromptFeeder(cap, self.PROMPT_ADD_TOKENS_PER_STEP) if is_prompt and self._intake is not None and cap > 0 else None
+        # the step's event lists, cleared in place each step so add_one appends to the current ones
+        list_prefill_events = []
+        list_events = []
+
+        def add_one(command: AddCommand) -> None:
+            """Give one AddCommand to the engine; a request it refuses or fails on ends alone."""
+            map_extra = {}
+            if is_prompt and command.decode_rank is not None:
+                map_extra["pd_decode_rank"] = command.decode_rank
+            if not command.use_prefix_cache:
+                map_extra["prefix_cache"] = False
+            if not command.use_decode_writeback:
+                map_extra["decode_writeback"] = False
+            try:
+                seq = engine.add_request(
+                    user_id="0",
+                    request_id=command.request_id,
+                    sampling_params=SamplingParams(**command.map_sampling),
+                    prompt_token_ids=np.asarray(command.list_token_ids, dtype=np.int32),
+                    multi_modal_data=self._multi_modal_data(command, has_multimodal),
+                    extra=map_extra or None,
+                )
+            except ValueError as error:
+                list_events.append(self._end_event(command.request_id, self.FINISH_ADD_REFUSED, str(error)))
+                return
+            except Exception:  # noqa: BLE001
+                # anything else the engine raises while adding one request fails that request alone; letting
+                # it out would end the rank and every request on it (12-08: a prefix-cache load error did)
+                detail = traceback.format_exc()
+                self._warn(f"adding {command.request_id} failed, ending that request alone", detail)
+                try:
+                    engine.abort_request(command.request_id)  # drop anything the engine kept of it
+                except Exception:  # noqa: BLE001
+                    pass
+                list_events.append(self._end_event(command.request_id, self.FINISH_ENGINE_ABORTED, detail[-2000:]))
+                return
+            if seq is None:
+                detail = "the engine dropped the request: a prompt token id is out of range"
+                list_events.append(self._end_event(command.request_id, self.FINISH_ADD_REFUSED, detail))
+                return
+            set_live.add(command.request_id)
+            if command.is_logprobs:
+                set_logprobs.add(command.request_id)
+            list_prefill_events.append(
+                PrefillEvent(
+                    request_id=command.request_id,
+                    cached_tokens=seq.cached_hit_tokens,
+                    local_hit_tokens=self._take_local_hit_tokens(engine, command.request_id),
+                )
+            )
+
         while True:
-            list_prefill_events = []
-            list_events = []
-            for command in self._drain_inbox():
+            list_prefill_events.clear()
+            list_events.clear()
+            if feeder is not None:
+                # read everything waiting; the feeder bounds what reaches the engine
+                list_commands = self._drain_inbox(None)
+            else:
+                list_commands = self._drain_inbox(self.PROMPT_ADD_TOKENS_PER_STEP if is_prompt and self._intake is not None else None)
+            for command in list_commands:
                 if isinstance(command, FlushCommand):
                     try:
                         self._outbox.put(FlushEvent(num_removed=engine.clear_prefix_cache(), detail=""))
-                    except RuntimeError as error:
+                    except Exception as error:  # noqa: BLE001
                         self._outbox.put(FlushEvent(num_removed=-1, detail=str(error)))
                 elif isinstance(command, LogprobsCommand):
                     if command.is_wanted:
@@ -334,45 +460,34 @@ class EngineRank:
                     else:
                         set_logprobs.discard(command.request_id)
                 elif isinstance(command, AddCommand):
-                    map_extra = {}
-                    if is_prompt and command.decode_rank is not None:
-                        map_extra["pd_decode_rank"] = command.decode_rank
-                    if not command.use_prefix_cache:
-                        map_extra["prefix_cache"] = False
-                    if not command.use_decode_writeback:
-                        map_extra["decode_writeback"] = False
-                    try:
-                        seq = engine.add_request(
-                            user_id="0",
-                            request_id=command.request_id,
-                            sampling_params=SamplingParams(**command.map_sampling),
-                            prompt_token_ids=np.asarray(command.list_token_ids, dtype=np.int32),
-                            multi_modal_data=self._multi_modal_data(command, has_multimodal),
-                            extra=map_extra or None,
-                        )
-                    except ValueError as error:
-                        list_events.append(self._end_event(command.request_id, self.FINISH_ADD_REFUSED, str(error)))
-                        continue
-                    if seq is None:
-                        detail = "the engine dropped the request: a prompt token id is out of range"
-                        list_events.append(self._end_event(command.request_id, self.FINISH_ADD_REFUSED, detail))
-                        continue
-                    set_live.add(command.request_id)
-                    if command.is_logprobs:
-                        set_logprobs.add(command.request_id)
-                    list_prefill_events.append(
-                        PrefillEvent(
-                            request_id=command.request_id,
-                            cached_tokens=seq.cached_hit_tokens,
-                        )
-                    )
+                    if feeder is not None:
+                        feeder.hold(command)
+                    else:
+                        add_one(command)
+                elif feeder is not None and feeder.drop(command.request_id):
+                    pass  # aborted while held by the feeder: it never reached the engine, nothing to free
                 elif is_completion or command.request_id in set_live:
                     # a completion rank aborts requests it has not admitted yet too: their KV may be on its way
                     set_live.discard(command.request_id)
                     set_logprobs.discard(command.request_id)
-                    engine.abort_request(command.request_id)
+                    try:
+                        engine.abort_request(command.request_id)
+                    except Exception:  # noqa: BLE001
+                        # a failed abort must not end the rank and every other request on it (12-08 02:45Z)
+                        self._warn(f"aborting {command.request_id} failed, the rank goes on", traceback.format_exc())
+            if feeder is not None:
+                scheduler = getattr(engine, "scheduler", None)  # every prompt engine has one; a stand-in may not
+                # catch7 (12-08 night): a prompt engine that holds loading requests out of its waiting queue counts
+                # them too (num_waiting_prompts), so the cap still bounds what the engine has taken in
+                counter = getattr(engine, "num_waiting_prompts", None)
+                if callable(counter):
+                    num_waiting = counter()
+                else:
+                    num_waiting = len(scheduler.waiting) if scheduler is not None else 0
+                for command in feeder.take(num_waiting):
+                    add_one(command)
             if list_prefill_events:
-                self._outbox.put(list_prefill_events)
+                self._outbox.put(list(list_prefill_events))
             list_pointers = engine.step()
             for request_id in list_engine_aborted:
                 if request_id in set_live:
@@ -403,22 +518,45 @@ class EngineRank:
                 request_id = RequestOutput.get_request_id(pointer)
                 if request_id not in set_live:
                     continue
-                is_finished = RequestOutput.get_finished(pointer)
-                is_logprobs = request_id in set_logprobs
-                if is_prompt and not is_finished:
-                    # handed off: its completion rank reports the token on admission, without its log probabilities
-                    set_handed_off.add(request_id)
-                    if is_logprobs:
-                        list_events.append(self._token_event(RequestOutput, pointer, request_id, False, True, is_handed_off=True))
-                    continue
-                list_events.append(self._token_event(RequestOutput, pointer, request_id, is_finished, is_logprobs))
+                try:
+                    is_finished = RequestOutput.get_finished(pointer)
+                    is_logprobs = request_id in set_logprobs
+                    if is_prompt and not is_finished:
+                        # handed off: its completion rank reports the token on admission, without its log probabilities
+                        set_handed_off.add(request_id)
+                        if is_logprobs:
+                            list_events.append(self._token_event(RequestOutput, pointer, request_id, False, True, is_handed_off=True))
+                        continue
+                    list_events.append(self._token_event(RequestOutput, pointer, request_id, is_finished, is_logprobs))
+                except Exception:  # noqa: BLE001
+                    # one request's output the rank cannot turn into an event ends that request alone
+                    detail = traceback.format_exc()
+                    self._warn(f"reporting {request_id} failed, ending that request alone", detail)
+                    set_handed_off.discard(request_id)
+                    try:
+                        engine.abort_request(request_id)
+                    except Exception:  # noqa: BLE001
+                        self._warn(f"aborting {request_id} failed, the rank goes on", traceback.format_exc())
+                    list_events.append(self._end_event(request_id, self.FINISH_ENGINE_ABORTED, detail[-2000:]))
+                    is_finished = True
                 if is_finished:
                     set_live.discard(request_id)
                     set_logprobs.discard(request_id)
             set_live.difference_update(set_handed_off)
             set_logprobs.difference_update(set_handed_off)
             if list_events:
-                self._outbox.put(list_events)
+                self._outbox.put(list(list_events))
+
+    @staticmethod
+    def _take_local_hit_tokens(engine: object, request_id: str) -> int:
+        """The prompt tokens of a request's cache hit its rank kept on the GPU; read once, as the engine drops it then."""
+        prefix_cache = getattr(engine, "prefix_cache", None)
+        take = getattr(prefix_cache, "take_local_hit_tokens", None)
+        return 0 if take is None else int(take(request_id))
+
+    def _warn(self, what: str, detail: str) -> None:
+        """A WARNING for one request's failure, on stderr (the container log), with the request id in `what`."""
+        print(f"WARNING rank {self._dp_rank}: {what}:\n{detail}", file=sys.stderr, flush=True)
 
     @staticmethod
     def _multi_modal_data(
@@ -494,12 +632,50 @@ class EngineRank:
             detail=detail,
         )
 
-    def _drain_inbox(self) -> list:
-        """Take the commands waiting for this rank without blocking the step loop."""
+    def _start_intake(self) -> None:
+        """Read the inbox in a thread of its own, so commands do not wait for the step loop.
+
+        The loop used to read the inbox itself with get_nowait between steps. A multiprocessing queue hands over one
+        pickled message at a time through a pipe, and a long prompt's command is about half a megabyte: while the
+        service's feeder thread was still writing the next one, get_nowait found the queue empty, so the loop took in
+        about one command per step and a burst of long prompts queued for minutes before the engine saw them. The
+        thread blocks on the inbox and moves every command, in order, to an in-process queue the loop drains.
+        """
+        if os.environ.get("DEEPINFER_RANK_INTAKE", "0") != "1":
+            # off by default (12-08): with the whole AgentX cache-pressure burst inside the prompt engine at once, prefix
+            # loads took every state slot and the strictly ordered prefill scheduler deadlocked (reports/rca_prefill_stall_1208.md);
+            # without the thread the loop reads the inbox itself, about one long prompt per step, as 2a0b1ca does
+            return
+        self._intake = queue.SimpleQueue()
+        threading.Thread(target=self._read_inbox, name=f"rank-{self._dp_rank}-intake", daemon=True).start()
+
+    def _read_inbox(self) -> None:
+        """The intake thread: move commands from the inbox to the in-process queue until the inbox fails."""
+        try:
+            while True:
+                self._intake.put(self._inbox.get())
+        except BaseException as error:  # noqa: BLE001
+            # the loop raises it: a rank that can no longer read its commands must fail, not hang
+            self._intake.put(_IntakeFailure(f"the rank's inbox failed: {error!r}"))
+
+    def _drain_inbox(self, max_add_tokens: int | None = None) -> list:
+        """Take the commands waiting for this rank, in order, without blocking the step loop.
+
+        At most COMMAND_BATCH_MAX; with max_add_tokens, the take also stops once its AddCommands hold that many prompt
+        tokens (the one that crosses it is kept).
+        """
         list_commands = []
+        num_add_tokens = 0
         while len(list_commands) < self.COMMAND_BATCH_MAX:
+            if max_add_tokens is not None and num_add_tokens >= max_add_tokens:
+                break
             try:
-                list_commands.append(self._inbox.get_nowait())
+                command = self._intake.get_nowait() if self._intake is not None else self._inbox.get_nowait()
             except queue.Empty:
                 break
+            if isinstance(command, _IntakeFailure):
+                raise RuntimeError(command.detail)
+            list_commands.append(command)
+            if isinstance(command, AddCommand):
+                num_add_tokens += len(command.list_token_ids)
         return list_commands
