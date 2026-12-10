@@ -16,6 +16,9 @@
 #
 #   DSV41_ROOT=/data0/deepinfer ./launch_dsv41_delivery.sh          # start (the container keeps restarting)
 #   ./launch_dsv41_delivery.sh --dry-run                            # print the docker run, start nothing
+#   ./launch_dsv41_delivery.sh --check                              # have docker parse the same spec (no GPUs, no
+#                                                                   # port, entrypoint true): run it before stopping
+#                                                                   # anything live; --dry-run only prints
 #
 # --restart unless-stopped is intended: on the production node the engine must come back by itself after a host or
 # dockerd restart (it then takes all 8 GPUs again). It also means that when start.sh gives up after three warm-ups and
@@ -50,6 +53,7 @@ RESTART=${DSV41_RESTART:-unless-stopped}
 
 IN=/opt/dsv41/runs/np1m12
 DRY=0; [ "${1:-}" = --dry-run ] && DRY=1
+CHECK=0; [ "${1:-}" = --check ] && CHECK=1
 die() { echo "launch_dsv41_delivery: $*" >&2; exit 1; }
 D=(docker); [ -w /var/run/docker.sock ] || D=(sudo docker)
 
@@ -73,11 +77,25 @@ ARGS=(run -d --name "$NAME" --restart "$RESTART"
 for pair in $NUMA_OVERRIDES; do
   pci=${pair%%=*} node=${pair##*=}
   [ -f "$NUMA/node$node" ] || die "no $NUMA/node$node for $pair"
-  ARGS+=(-v "$NUMA/node$node:/sys/bus/pci/devices/$pci/numa_node:ro")
+  # --mount, not -v: the colons in a PCI address break the -v src:dst:mode split ("invalid spec ... too many colons")
+  ARGS+=(--mount "type=bind,source=$NUMA/node$node,target=/sys/bus/pci/devices/$pci/numa_node,readonly")
 done
 ARGS+=("$IMAGE")
 
 if [ "$DRY" = 1 ]; then printf '%q ' "${D[@]}" "${ARGS[@]}"; echo; exit 0; fi
+if [ "$CHECK" = 1 ]; then
+  # the same mounts, env and image, without the GPUs, the port, -d and the restart policy (which --rm refuses)
+  LIST_CHECK=(run --rm --name "$NAME-check" --entrypoint true)
+  for ((i = 4; i < ${#ARGS[@]}; i++)); do
+    case "${ARGS[i]}" in
+      --gpus|-p|--restart) i=$((i + 1)) ;;
+      *) LIST_CHECK+=("${ARGS[i]}") ;;
+    esac
+  done
+  "${D[@]}" "${LIST_CHECK[@]}" || die "docker refused the spec above; nothing was started"
+  echo "docker accepted the spec (mounts, env, image); nothing was started"
+  exit 0
+fi
 
 "${D[@]}" container inspect "$NAME" > /dev/null 2>&1 && die "a container named $NAME exists; stop or rename it first (this script removes nothing)"
 [ -n "$(ss -Hltn "sport = :$PORT")" ] && die "port $PORT is in use on some address: $(ss -Hltn "sport = :$PORT" | awk '{print $4}' | paste -sd' ')"
