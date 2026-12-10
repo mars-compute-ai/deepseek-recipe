@@ -11,7 +11,8 @@
 #                      DSV41_RDMA=1 on a node whose NICs are cabled, which also adds /dev/infiniband
 #   NP_GPU_MEM=0.85    with NP_RDMA=0 the NVLink engram peer table is back (about 23 GB per GPU); 0.89 is for RDMA
 #   the API key and the gateway's hold key, as files; the served model name the gateway sends
-# Mounts: the weights, the secrets, the NUMA overrides (optional), the logs and the JIT cache.
+# Mounts: the weights, the two key files (each on its own, read-only; not the secrets directory), the NUMA overrides
+# (optional), the logs and the JIT cache.
 #
 #   DSV41_ROOT=/data0/deepinfer ./launch_dsv41_delivery.sh          # start (the container keeps restarting)
 #   ./launch_dsv41_delivery.sh --dry-run                            # print the docker run, start nothing
@@ -64,7 +65,8 @@ ARGS=(run -d --name "$NAME" --restart "$RESTART"
   -e API_KEY_FILE=/run/dsv41-secrets/engine_api_key
   -e NP_ARGS="--served-model-name $SERVED_NAME --hold-decision-key-file /run/dsv41-secrets/hold_decision_key"
   -v "$MODEL:/opt/dsv41/model:ro"
-  -v "$SECRETS:/run/dsv41-secrets:ro"
+  -v "$SECRETS/engine_api_key:/run/dsv41-secrets/engine_api_key:ro"
+  -v "$SECRETS/hold_decision_key:/run/dsv41-secrets/hold_decision_key:ro"
   -v "$LOGS:$IN/logs"
   -v "$CACHE:$IN/jitcache")
 [ "$RDMA" = 1 ] && ARGS+=(--device /dev/infiniband)
@@ -82,11 +84,14 @@ if [ "$DRY" = 1 ]; then printf '%q ' "${D[@]}" "${ARGS[@]}"; echo; exit 0; fi
 shm_free_gb=$(df -BG --output=avail /dev/shm | tail -1 | tr -dc 0-9)
 [ "$shm_free_gb" -ge "$SHM_MIN_GB" ] || die "/dev/shm has ${shm_free_gb} GB free; the Mooncake segment needs ${SHM_MIN_GB} GB (DSV41_SHM_MIN_GB)"
 mkdir -p "$LOGS"
-# The image ships a warm JIT cache (about 1 GB) at $IN/jitcache; a mount would hide it, so an empty cache dir is
-# seeded from the image first and later starts reuse what earlier ones compiled.
-if [ ! -d "$CACHE" ] || [ -z "$(ls -A "$CACHE" 2>/dev/null)" ]; then
+# The image ships a warm JIT cache (about 1 GB) at $IN/jitcache; a mount would hide it, so the cache dir is seeded
+# from the image first and later starts reuse what earlier ones compiled. The marker is written only after the copy
+# finished, so a seed cut short is copied again (over what it left) on the next start.
+SEED_MARK=.dsv41-seeded-from-image
+if [ ! -f "$CACHE/$SEED_MARK" ]; then
   mkdir -p "$CACHE"
-  "${D[@]}" run --rm --entrypoint bash -v "$CACHE:/seed" "$IMAGE" -c "cp -a $IN/jitcache/. /seed/"
+  "${D[@]}" run --rm --entrypoint bash -v "$CACHE:/seed" "$IMAGE" -c "cp -a $IN/jitcache/. /seed/ && echo $IMAGE > /seed/$SEED_MARK" \
+    || die "seeding $CACHE from the image failed; run again to retry"
   echo "seeded $CACHE from the image's JIT cache"
 fi
 "${D[@]}" "${ARGS[@]}"
