@@ -1,5 +1,5 @@
 """A failed rank ends the requests in flight instead of leaving them waiting (7bcd0fdc saw a non-streamed chat hang
-for over two hours on manifold after a prompt rank died, with /health already reporting the failure)."""
+for over two hours on a B200 node after a prompt rank died, with /health already reporting the failure)."""
 
 import asyncio
 import json

@@ -936,7 +936,7 @@ class DeepInferBackend(InferenceBackend):
 
         A failed rank sends no more events, and with expert parallelism its instance's other ranks stall in their
         collectives, so a waiting request would otherwise hang until its client gives up (hours for a non-streamed
-        chat, seen on manifold). Every stream gets RANK_FAILED_REASON, which _run raises as a BackendError; new
+        chat, seen on a B200 node). Every stream gets RANK_FAILED_REASON, which _run raises as a BackendError; new
         requests are refused from here on, as /health reports.
         """
         with self._lock:
