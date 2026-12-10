@@ -9,6 +9,16 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Added
 
+- **A failed cancel no longer takes the rank down.** An error the engine raises while a request is being cancelled
+  is logged, and the rank keeps serving its other requests.
+- **An engine error while a request is being added fails that request alone.** Any exception the engine raises in
+  adding one request (other than a refusal) now ends that request with a server error, and the rank goes on with the
+  next. Before, it ended the whole rank and every request on it with it.
+- **Long prompts no longer queue before the prompt ranks after a burst.** Each rank now reads its command queue on a
+  thread of its own, so the step loop takes in every command that has arrived. Before, the loop polled the queue
+  between steps, and with prompts of about 100k tokens (half a megabyte per command) it took in about one per step:
+  after a burst, time to first token grew to tens of seconds while the requests waited before the engine. A prompt
+  rank's step now takes adds up to about 1M prompt tokens (each add loads its cached prefix before the step runs).
 - **Where the service's time went, per request.** Every protocol answer carries `x-engine-timing` in Server-Timing
   syntax (milliseconds): `body` waiting for the request body, `prepare` converting, rendering and encoding it, and
   `first` from then to the first frame (for a stream, the engine has taken the request; for a JSON answer, its first
