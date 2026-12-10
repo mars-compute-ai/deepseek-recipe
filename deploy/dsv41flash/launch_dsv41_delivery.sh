@@ -1,6 +1,6 @@
 #!/bin/bash
-# Starts DeepSeek-V4.1-Flash-1017 on one 8xB300 node from the delivery image, by digest, as it serves on yotta-b300-2
-# since 12-10: p3d5 (3 prompt + 5 decode ranks, the image's serve.sh default), the engine on 127.0.0.1:30001 only
+# Starts DeepSeek-V4.1-Flash-1017 on one 8xB300 node from the delivery image, by digest, as it serves on the production
+# node since 12-10: p3d5 (3 prompt + 5 decode ranks, the image's serve.sh default), the engine on 127.0.0.1:30001 only
 # (the node's tunnel forwards there; never --network host: serve.sh binds 0.0.0.0:8100 inside the container).
 #
 # The code is the image's own: DeepInfer dsv41flash-delivery-1210 and this recipe's dsv41flash-delivery-1210, file
@@ -16,6 +16,16 @@
 #   DSV41_ROOT=/data0/deepinfer ./launch_dsv41_delivery.sh          # start (the container keeps restarting)
 #   ./launch_dsv41_delivery.sh --dry-run                            # print the docker run, start nothing
 #
+# --restart unless-stopped is intended: on the production node the engine must come back by itself after a host or
+# dockerd restart (it then takes all 8 GPUs again). It also means that when start.sh gives up after three warm-ups and
+# exits 1, Docker starts the cycle again. To stop it then (or at any time), stop the container, which keeps it and its
+# logs: `docker update --restart no dsv41-delivery && docker stop -t 60 dsv41-delivery`, then read
+# $DSV41_LOGS/server.best.log. Set DSV41_RESTART=on-failure:3 (or no) to bound it on a node that is not serving.
+#
+# Host shared memory: with --ipc host the Mooncake DRAM segment (512 GB, the image's NP_SEGMENT_SIZE default) lives in
+# the host's /dev/shm, and serve.sh wants 64 GB free beyond that; the script refuses to start with less than
+# DSV41_SHM_MIN_GB (default 576) free there.
+#
 # Never prints a key. Stops nothing: it refuses to start while the container name or 127.0.0.1:30001 is taken.
 set -euo pipefail
 
@@ -28,9 +38,10 @@ LOGS=${DSV41_LOGS:-$ROOT/logs/delivery}
 CACHE=${DSV41_CACHE:-$ROOT/cache/delivery-jit}
 NUMA=${DSV41_NUMA:-$ROOT/numa}                     # node0, node1: files holding "0" and "1"
 # DSV41_NUMA_OVERRIDES: "PCI=node ...", for a VM whose sysfs reports numa_node -1 for the NICs, e.g.
-#   "0000:1c:00.0=0 0000:9d:00.0=1"; empty (the default) mounts none, as on yotta-b300-2 whose sysfs is right.
+#   "0000:1c:00.0=0 0000:9d:00.0=1"; empty (the default) mounts none, as on the production node, whose sysfs is right.
 NUMA_OVERRIDES=${DSV41_NUMA_OVERRIDES:-}
 PORT=${DSV41_PORT:-30001}
+SHM_MIN_GB=${DSV41_SHM_MIN_GB:-576}       # 512 GB Mooncake segment + serve.sh's 64 GB margin
 RDMA=${DSV41_RDMA:-0}
 GPU_MEM=${DSV41_GPU_MEM:-0.85}
 SERVED_NAME=${DSV41_SERVED_MODEL_NAME:-deepseek-v4.1-flash}
@@ -67,7 +78,9 @@ ARGS+=("$IMAGE")
 if [ "$DRY" = 1 ]; then printf '%q ' "${D[@]}" "${ARGS[@]}"; echo; exit 0; fi
 
 "${D[@]}" container inspect "$NAME" > /dev/null 2>&1 && die "a container named $NAME exists; stop or rename it first (this script removes nothing)"
-ss -ltn | grep -q "127.0.0.1:$PORT " && die "127.0.0.1:$PORT is in use"
+[ -n "$(ss -Hltn "sport = :$PORT")" ] && die "port $PORT is in use on some address: $(ss -Hltn "sport = :$PORT" | awk '{print $4}' | paste -sd' ')"
+shm_free_gb=$(df -BG --output=avail /dev/shm | tail -1 | tr -dc 0-9)
+[ "$shm_free_gb" -ge "$SHM_MIN_GB" ] || die "/dev/shm has ${shm_free_gb} GB free; the Mooncake segment needs ${SHM_MIN_GB} GB (DSV41_SHM_MIN_GB)"
 mkdir -p "$LOGS"
 # The image ships a warm JIT cache (about 1 GB) at $IN/jitcache; a mount would hide it, so an empty cache dir is
 # seeded from the image first and later starts reuse what earlier ones compiled.
