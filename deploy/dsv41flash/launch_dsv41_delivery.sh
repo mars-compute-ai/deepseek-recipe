@@ -19,6 +19,9 @@
 #   ./launch_dsv41_delivery.sh --check                              # have docker parse the same spec (no GPUs, no
 #                                                                   # port, entrypoint true): run it before stopping
 #                                                                   # anything live; --dry-run only prints
+# --check skips the container-name, port and /dev/shm checks, so it can run while the old engine still holds them;
+# its one side effect is creating the logs and JIT-cache directories (as you, not root) if they are missing.
+# Any other argument is refused: only no argument starts the engine.
 #
 # --restart unless-stopped is intended: on the production node the engine must come back by itself after a host or
 # dockerd restart (it then takes all 8 GPUs again). It also means that when start.sh gives up after three warm-ups and
@@ -52,9 +55,15 @@ SERVED_NAME=${DSV41_SERVED_MODEL_NAME:-deepseek-v4.1-flash}
 RESTART=${DSV41_RESTART:-unless-stopped}
 
 IN=/opt/dsv41/runs/np1m12
-DRY=0; [ "${1:-}" = --dry-run ] && DRY=1
-CHECK=0; [ "${1:-}" = --check ] && CHECK=1
 die() { echo "launch_dsv41_delivery: $*" >&2; exit 1; }
+DRY=0 CHECK=0
+# a typo such as --chek must not start the engine
+case "$#:${1:-}" in
+  0:) ;;
+  1:--dry-run) DRY=1 ;;
+  1:--check) CHECK=1 ;;
+  *) die "usage: $0 [--dry-run | --check]; got: $*" ;;
+esac
 D=(docker); [ -w /var/run/docker.sock ] || D=(sudo docker)
 
 [ -f "$MODEL/config.json" ] || die "no weights at $MODEL"
@@ -85,13 +94,16 @@ ARGS+=("$IMAGE")
 if [ "$DRY" = 1 ]; then printf '%q ' "${D[@]}" "${ARGS[@]}"; echo; exit 0; fi
 if [ "$CHECK" = 1 ]; then
   # the same mounts, env and image, without the GPUs, the port, -d and the restart policy (which --rm refuses)
-  LIST_CHECK=(run --rm --name "$NAME-check" --entrypoint true)
+  # NVIDIA_VISIBLE_DEVICES=void: the image sets it to all, so on a node whose default runtime is nvidia the check
+  # container would get the GPU device nodes even without --gpus
+  LIST_CHECK=(run --rm --name "$NAME-check" --entrypoint true -e NVIDIA_VISIBLE_DEVICES=void)
   for ((i = 4; i < ${#ARGS[@]}; i++)); do
     case "${ARGS[i]}" in
       --gpus|-p|--restart) i=$((i + 1)) ;;
       *) LIST_CHECK+=("${ARGS[i]}") ;;
     esac
   done
+  mkdir -p "$LOGS" "$CACHE"   # else docker creates them root-owned for the bind mounts
   "${D[@]}" "${LIST_CHECK[@]}" || die "docker refused the spec above; nothing was started"
   echo "docker accepted the spec (mounts, env, image); nothing was started"
   exit 0
