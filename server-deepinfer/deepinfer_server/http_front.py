@@ -4,27 +4,17 @@ import argparse
 import asyncio
 import hmac
 import ipaddress
-import re
-from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
+from .fleet_holds import HoldError, Holds
 
 
-HOLD_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
 REQUEST_HEADERS = ("content-type", "content-encoding", "accept", "anthropic-version",
                    "anthropic-beta", "x-request-id")
 RESPONSE_HEADERS = ("content-type", "content-encoding", "cache-control", "x-request-id",
                     "retry-after", "x-engine-timing")
-
-
-@dataclass
-class Hold:
-    decision: asyncio.Future
-    expires: float
-    claimed: bool = False
-    abandoned: bool = False
 
 
 def create_app(upstream, engine_key, decision_key, *, hold_seconds=15, max_slots=1024,
@@ -40,7 +30,7 @@ def create_app(upstream, engine_key, decision_key, *, hold_seconds=15, max_slots
         raise ValueError("invalid hold timeout")
 
     app = web.Application(client_max_size=body_limit, handler_args={"auto_decompress": False})
-    holds = {}
+    holds = Holds(hold_seconds, max_slots)
     uploads = asyncio.Semaphore(max_uploads)
     session = None
 
@@ -55,19 +45,6 @@ def create_app(upstream, engine_key, decision_key, *, hold_seconds=15, max_slots
         if not hmac.compare_digest(actual, f"Bearer {key}".encode()):
             raise web.HTTPUnauthorized()
 
-    def slot(hold_id):
-        if not HOLD_ID.fullmatch(hold_id):
-            raise web.HTTPBadRequest(text="invalid hold id")
-        loop = asyncio.get_running_loop()
-        now = loop.time()
-        for expired in [key for key, value in holds.items() if value.expires <= now]:
-            del holds[expired]
-        if hold_id not in holds:
-            if len(holds) >= max_slots:
-                raise web.HTTPServiceUnavailable(text="too many holds")
-            holds[hold_id] = Hold(loop.create_future(), now + hold_seconds)
-        return holds[hold_id]
-
     async def decide(request):
         authorize(request, decision_key)
         if request.content_length is None or request.content_length > 128:
@@ -76,18 +53,11 @@ def create_app(upstream, engine_key, decision_key, *, hold_seconds=15, max_slots
             payload = await request.json()
         except (UnicodeError, ValueError):
             raise web.HTTPBadRequest() from None
-        if payload not in ({"decision": "go"}, {"decision": "cancel"}):
-            raise web.HTTPBadRequest()
-        entry = slot(request.match_info["hold_id"])
-        decision = payload["decision"]
-        if entry.abandoned:
-            raise web.HTTPConflict()
-        if entry.decision.done():
-            if entry.decision.result() != decision:
-                raise web.HTTPConflict()
-        else:
-            entry.decision.set_result(decision)
-        return web.json_response({"status": "applied" if entry.claimed else "recorded"})
+        try:
+            status = holds.decide(request.match_info["hold_id"], payload)
+        except HoldError as error:
+            return web.Response(status=error.status)
+        return web.json_response({"status": status})
 
     async def forward(request):
         authorize(request, engine_key)
@@ -99,7 +69,10 @@ def create_app(upstream, engine_key, decision_key, *, hold_seconds=15, max_slots
                 raise web.HTTPBadRequest()
             if uploads.locked():
                 raise web.HTTPServiceUnavailable(text="held upload capacity reached")
-            entry = slot(hold_id)
+            try:
+                entry = holds.slot(hold_id)
+            except HoldError as error:
+                return web.Response(status=error.status)
             if entry.claimed:
                 raise web.HTTPConflict()
             entry.claimed = True

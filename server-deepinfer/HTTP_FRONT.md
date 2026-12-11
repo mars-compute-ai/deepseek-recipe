@@ -1,6 +1,12 @@
 # Run the HTTP inference front
 
-Run one front per fleet endpoint on the inference host with Python 3.11 or newer. The upstream is a fixed loopback HTTP origin serving SGLang or the Kimi front. Use the fleet engine key and the separate hostname-derived hold decision key for that endpoint.
+## Kimi
+
+Install `kimi/mc_front.py` in the existing `/mc` mount beside `mc_compat.py` and make `deepinfer_server/fleet_holds.py` importable with `PYTHONPATH`. Keep the existing `python /mc/mc_front.py` command, container, port, tunnel and single Uvicorn process. Set `FLEET_ENGINE_KEY_FILE` and `FLEET_HOLD_DECISION_KEY_FILE` to separate mounted key files. With both omitted, ordinary traffic continues and held requests are refused. On `go` the same process invokes its existing Kimi ASGI application for the original path and request body. Preserve its `K3_RECIPE`, router, prefill and decode settings. Qualify the running front before advertising `holdsRequests`.
+
+## Standalone SGLang endpoint
+
+Run one front per fleet endpoint on the inference host with Python 3.11 or newer. The upstream is a fixed loopback HTTP origin serving SGLang. Use the fleet engine key and the separate hostname-derived hold decision key for that endpoint.
 
 ```
 python -m pip install -r requirements-http-front.txt
