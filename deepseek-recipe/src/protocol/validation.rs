@@ -1,6 +1,6 @@
 use deepseek_recipe_core::messages::InputMessage;
 
-use crate::protocol::json_schema::{JsonSchema, normalize_strict_schema, validate_schema};
+use crate::protocol::json_schema::validate_schema;
 use crate::request::{ConversionError, InferenceOptions};
 
 /// Maximum UTF-8 byte length of a tool name.
@@ -197,36 +197,16 @@ pub(super) fn unknown_named_tool(name: &str) -> ConversionError {
     ))
 }
 
-/// Normalize the parameter schema of a strict tool, or validate the schema of
-/// a non-strict tool, returning the schema to store.
+/// Validate the parameter schema of a tool.
 ///
-/// With `strict: true`, the schema is normalized for strict decoding: every
-/// object lists all properties as required and forbids additional properties,
-/// and the top level must be an object; a missing schema becomes an empty
-/// object. Otherwise a present schema must be a valid JSON Schema that
-/// declares `type: "object"`, and it is stored as written; an absent schema
-/// stays absent.
-pub(super) fn normalize_tool_parameters(
+/// The schema must be a valid JSON Schema that declares `type: "object"`.
+/// `strict: true` changes neither the check nor the schema: DeepSeek's API
+/// also accepts the same schemas in both modes and renders them as written.
+pub(super) fn validate_tool_parameters(
     name: &str,
-    parameters: Option<serde_json::Value>,
-    strict: Option<bool>,
-) -> Result<Option<serde_json::Value>, ConversionError> {
-    if strict == Some(true) {
-        let schema = parameters.unwrap_or_else(|| {
-            serde_json::to_value(JsonSchema::default()).expect("the default schema serializes")
-        });
-        return normalize_strict_schema(
-            schema,
-            true,
-            |err| format!("Invalid tool parameters schema : {err}"),
-            "The top level of the function parameters schema must be an object.",
-        )
-        .map(Some);
-    }
-    let Some(parameters) = parameters else {
-        return Ok(None);
-    };
-    validate_schema(&parameters).map_err(|err| {
+    parameters: &serde_json::Value,
+) -> Result<(), ConversionError> {
+    validate_schema(parameters).map_err(|err| {
         ConversionError::bad_request(format!("Invalid schema for function '{name}': {err}"))
     })?;
     let schema_type = parameters.get("type").unwrap_or(&serde_json::Value::Null);
@@ -236,31 +216,14 @@ pub(super) fn normalize_tool_parameters(
              \"object\"', got 'type: {schema_type}'."
         )));
     }
-    Ok(Some(parameters))
+    Ok(())
 }
 
 /// Validate the schema of a `json_schema` response format or Responses text
-/// format.
-///
-/// With `strict: true`, the schema must normalize for strict decoding and have
-/// an object top level; the normalized schema is returned for the output
-/// constraint. Otherwise it must be a valid JSON Schema and is returned as is.
-/// The schema is rendered as written either way.
-pub(super) fn validate_response_schema(
-    schema: &serde_json::Value,
-    strict: Option<bool>,
-) -> Result<serde_json::Value, ConversionError> {
-    if strict == Some(true) {
-        return normalize_strict_schema(
-            schema.clone(),
-            false,
-            |err| format!("Invalid json schema: {err}"),
-            "The top level of the json schema must be an object.",
-        );
-    }
+/// format, which must be a valid JSON Schema, with `strict: true` or without.
+pub(super) fn validate_response_schema(schema: &serde_json::Value) -> Result<(), ConversionError> {
     validate_schema(schema)
-        .map_err(|err| ConversionError::bad_request(format!("Invalid json schema: {err}")))?;
-    Ok(schema.clone())
+        .map_err(|err| ConversionError::bad_request(format!("Invalid json schema: {err}")))
 }
 
 /// Return whether the content of any message contains `json` as a substring,

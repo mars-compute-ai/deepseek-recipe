@@ -1265,7 +1265,7 @@ class Service:
     def _messages_output_constraint(self, protocol: Protocol, map_body: dict, model: str) -> OutputConstraint | None:
         """The output constraint of a Messages `output_config.format`, or None.
 
-        The schema goes through the recipe's own check and normalization for a Chat `json_schema` response format
+        The schema goes through the recipe's own check for a Chat `json_schema` response format
         (same Rust code), so a schema Chat refuses is refused here with the same message, and a valid one is
         decoded under the same constraint. Where tools set a constraint of their own, that one is kept, as in Chat.
         """

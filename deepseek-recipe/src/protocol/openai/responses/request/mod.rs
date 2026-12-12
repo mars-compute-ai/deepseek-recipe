@@ -19,10 +19,9 @@
 //! unsupported-image text `[Unsupported Image]` without validation. Text that
 //! spells the image token stays plain text.
 //!
-//! `top_logprobs` enables output token log probabilities. Conversion
-//! normalizes the parameters of a function tool with `strict: true` as strict
-//! tool parameters and passes the flag through; enforcement during inference
-//! belongs to the caller.
+//! `top_logprobs` enables output token log probabilities. Conversion keeps a
+//! schema as written, with `strict: true` or without, and passes the flag of a
+//! function tool through; enforcement during inference belongs to the caller.
 //!
 //! Conversion preserves response settings, custom tool names, and namespace
 //! mappings for [`ProtocolRequest::chunk_generator`].

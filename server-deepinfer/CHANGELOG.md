@@ -135,6 +135,14 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Fixed
 
+- **A strict schema is used as written**, as on DeepSeek's API, in Chat and Responses, for `json_schema` formats and
+  for function tools. A schema with a field that is a `$ref` into `$defs`, which Pydantic and the OpenAI SDK write for
+  a nested model, was answered 200 with an empty text: the service dropped `$defs`, so the engine got a schema it could
+  not compile. Schemas with `anyOf` members without a `type`, fields with `enum` alone, `allOf`, optional properties,
+  `additionalProperties: true` or a `date-time` format were a 400. `const`, an integer `enum` and `minItems` were not
+  enforced. `strict: true` now takes what `strict: false` takes, with the same constraint and the same prompt. A field
+  outside `required` is optional; a strict schema without `required` used to make every field required.
+
 - **A stop sequence ends a stream as a stop.** When a stop sequence matched before the last token of an engine step,
   the step's later tokens were still pushed to the stream processor, which had finished: a Chat stream with `stop`
   ended with an error chunk after its text, and a Messages stream with `stop_sequences` with an `error` event.

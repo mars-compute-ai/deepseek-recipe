@@ -8,6 +8,20 @@ minor version can contain incompatible changes.
 
 ## Unreleased
 
+### Fixed
+
+- **Strict schemas are used as written.** Conversion accepts with
+  `strict: true` the schemas it accepts without, in function tools and in the
+  `json_schema` formats of Chat Completions and Responses, and no longer
+  rewrites them, as on DeepSeek's API. Before, it rejected `anyOf` members
+  without a `type`, fields with `enum` alone, `allOf`, optional properties,
+  `additionalProperties: true`, objects without properties, arrays without
+  `items`, and most string formats. It also dropped `$defs` while it kept the
+  references into it, and dropped `const`, an integer `enum`, `minItems`, and
+  other keywords, so the output constraint was invalid or too loose. A strict
+  schema that is not a valid JSON Schema now gets the error message of a
+  non-strict one.
+
 ## 0.2.0 - 2026-10-20
 
 This release changes the public API of every crate and of the Python package.

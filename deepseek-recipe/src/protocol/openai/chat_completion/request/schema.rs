@@ -206,9 +206,9 @@ pub struct ChatCompletionFunctionDefinition {
     pub description: Option<String>,
     /// A JSON Schema of type object. Omission renders an empty schema.
     pub parameters: Option<serde_json::Value>,
-    /// With `true`, conversion normalizes [`parameters`](Self::parameters) as
-    /// strict tool parameters. Conversion passes the flag through in the tool
-    /// definition; enforcement during inference belongs to the caller.
+    /// Conversion passes the flag through in the tool definition and keeps
+    /// [`parameters`](Self::parameters) as written; enforcement during inference
+    /// belongs to the caller.
     pub strict: Option<bool>,
 }
 
