@@ -881,7 +881,7 @@ class DeepInferBackend(InferenceBackend):
         elif constraint is not None and constraint.kind in self.MAP_SCHEMA_TYPES:
             map_so_args = {
                 "schema_type": self.MAP_SCHEMA_TYPES[constraint.kind],
-                "schema": constraint.schema or self.SCHEMA_ANY_JSON,
+                "schema": request.enforced_schema or constraint.schema or self.SCHEMA_ANY_JSON,
             }
             if request.starts_in_reasoning:
                 map_so_args["trigger_token_ids"] = self._list_thinking_end_ids

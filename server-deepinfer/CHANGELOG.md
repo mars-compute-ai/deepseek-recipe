@@ -143,6 +143,25 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   enforced. `strict: true` now takes what `strict: false` takes, with the same constraint and the same prompt. A field
   outside `required` is optional; a strict schema without `required` used to make every field required.
 
+- **A schema the engine cannot compile no longer gives an empty answer.** A `json_schema` format, or a Messages
+  `output_config.format`, with a `pattern` the engine's grammar library does not support (`\b`, `\p{L}`, a
+  backreference) was answered 200 with no text, strict or not; so were an empty `enum`, a field whose schema is `false`,
+  and a draft-07 `items` list. The service now tries the schema first: it leaves out the patterns that do not compile,
+  and when that is not enough the answer is any JSON. DeepSeek's API answers these too, except the `items` list, which
+  it refuses.
+
+- **Tools with `strict: true` are held to their schemas** when the model decides to call one, and when a call is
+  forced, in Chat and Responses. The answer may still be text; inside a tool call the engine only lets the model write
+  a declared tool and parameters that meet its schema, in the schema's order. Before, a strict tool's arguments could
+  break an `enum`, leave out a required field or add one. DeepSeek's API enforces this on its `/beta` address. The
+  first request with a tool list compiles its grammar (about 0.2 s for 30 tools with 8 fields each); a tool list of more
+  than 256 KB is not enforced. A parameter name the schema allows but does not declare may hold ASCII letters, digits
+  and `_` only.
+
+- **More schemas are accepted**, as on DeepSeek's API, strict or not: a `pattern` that is no valid regular expression, a
+  `$ref` that finds no target, an unknown `$schema`, and tool parameters without `type: "object"` at the top (`{}`, a
+  `$ref`, an `anyOf`). They were a 400. Tool parameters of another type, such as `string`, still are.
+
 - **A stop sequence ends a stream as a stop.** When a stop sequence matched before the last token of an engine step,
   the step's later tokens were still pushed to the stream processor, which had finished: a Chat stream with `stop`
   ended with an error chunk after its text, and a Messages stream with `stop_sequences` with an `error` event.

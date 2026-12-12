@@ -48,6 +48,8 @@ from deepinfer_server.body_location import BodyLocator
 from deepinfer_server.body_location import StringValue
 from deepinfer_server.forced_tools import ForcedToolChoice
 from deepinfer_server.latest_reminder import LatestReminders
+from deepinfer_server.output_schema import OutputSchema
+from deepinfer_server.output_schema import StrictTools
 from deepinfer_server.thinking_usage import ThinkingTokens
 
 
@@ -842,6 +844,7 @@ class Service:
         map_body = self._fields_checked_here(protocol, body)
         options_conversion = self._options if protocol.name == "chat_completions" else self._options_filled
         tool_call_grammar = None
+        forced = None
         try:
             converted = protocol_request.convert(options_conversion)
         except ConversionError as error:
@@ -866,6 +869,12 @@ class Service:
         if tool_call_grammar is not None:
             # a forced call's answer is the call: a Messages output_config.format has no text left to shape
             output_constraint = None
+        if b'"strict"' in body:
+            tool_call_grammar = self._strict_tool_grammar(options.output_constraint, forced) or tool_call_grammar
+        constraint = options.output_constraint or output_constraint
+        enforced_schema = None
+        if constraint is not None and constraint.kind == "json" and constraint.schema:
+            enforced_schema = OutputSchema.enforceable(constraint.schema)
         if (options.logprobs or options.top_logprobs is not None) and not self._backend.serves_logprobs():
             param = "logprobs" if options.top_logprobs is None else "top_logprobs"
             raise ServiceError(
@@ -930,6 +939,7 @@ class Service:
                 sampling_adjustments=self._sampling_adjustments(protocol, map_body),
                 ignore_eos=protocol.name == "chat_completions" and map_body.get("ignore_eos", False),
                 tool_call_grammar=tool_call_grammar,
+                enforced_schema=enforced_schema,
             ),
         )
 
@@ -1287,6 +1297,28 @@ class Service:
         }
         # a refused schema raises the recipe's ConversionError, which the caller answers in Anthropic's envelope
         return ChatCompletionRequest(map_chat).convert(self._options).inference_options.output_constraint
+
+    @staticmethod
+    def _strict_tool_grammar(constraint: OutputConstraint | None, forced: ForcedToolChoice | None) -> str | None:
+        """The grammar that holds tool calls to their schemas when the request's tools are strict, or None.
+
+        Args:
+            constraint: the conversion's constraint; with tools it lists them, all strict or none (the recipe refuses
+                a mix)
+            forced: the forced tool choice this service turned into auto, if it did
+        """
+        if constraint is None or not constraint.kind.startswith("tool_call"):
+            return None
+        if not all(tool["function"]["strict"] for tool in json.loads(constraint.schema)):
+            return None
+        if forced is not None:
+            start = StrictTools.START_CALLS
+        elif constraint.kind == "tool_call_required":
+            # the prompt of a forced choice outside thinking mode ends with the opened tool-call block
+            start = StrictTools.START_INSIDE_CALLS
+        else:
+            start = StrictTools.START_TEXT
+        return StrictTools.grammar(constraint.schema, start, forced is None or forced.is_parallel)
 
     @staticmethod
     def _push(processor: StreamProcessor, chunk: InferenceChunk, is_stream: bool) -> list:

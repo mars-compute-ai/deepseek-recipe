@@ -10,6 +10,7 @@ from deepinfer_server.backend import MockBackend
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.deepinfer_backend import WarmupConfig
 from deepinfer_server.engine_rank import RankConfig
+from deepinfer_server.output_schema import OutputSchema
 from deepinfer_server.prefill_balance import PrefillBalancer
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
@@ -255,6 +256,7 @@ def main() -> None:
             tokenizer=tokenizer,
             token_interval_seconds=args.mock_token_interval,
         )
+    OutputSchema.preload()
     service = Service(
         config=config,
         backend=backend,

@@ -3,6 +3,8 @@
 # environment must hold.
 deepseek-recipe==0.2.0
 fastapi>=0.115,<1
+# checks and writes the grammars the engine compiles, so it must be the engine's version
+xgrammar==0.2.9
 uvicorn>=0.34,<1
 # the image warm-up writes its images with Pillow and draws their pixels with NumPy
 numpy>=1.26
