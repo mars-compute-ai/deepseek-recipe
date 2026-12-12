@@ -1,0 +1,354 @@
+"""What of a request's JSON Schema the engine is asked to enforce: schemas that do not compile, and strict tools."""
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+import pytest
+import xgrammar
+from deepinfer_server.output_schema import OutputSchema
+from deepinfer_server.output_schema import StrictTools
+from deepseek_recipe import ChatCompletionRequest
+from deepseek_recipe import ConversionOptions
+from deepseek_recipe import DeepseekV41Encoding
+from test_compat import SpyBackend
+from test_compat import messages_body
+from test_compat import post
+from test_compat import sampling_arguments
+from test_guards import TOKENIZER
+from test_guards import TOKENIZER_PATH
+
+DSML = StrictTools.DSML
+END_OF_SENTENCE = "<｜end▁of▁sentence｜>"
+
+
+def field(schema, **map_extra) -> dict:
+    return {"type": "object", "properties": {"p": schema}, "required": ["p"], **map_extra}
+
+
+def format_body(protocol: str, schema, strict: bool = False) -> dict:
+    """A request whose answer must be JSON of `schema`, in each protocol's own field."""
+    if protocol == "chat_completions":
+        json_schema = {"name": "r", "strict": strict, "schema": schema}
+        return {"messages": [{"role": "user", "content": "json"}],
+                "response_format": {"type": "json_schema", "json_schema": json_schema}}
+    if protocol == "responses":
+        return {"input": "json", "text": {"format": {"type": "json_schema", "name": "r", "strict": strict, "schema": schema}}}
+    return messages_body(output_config={"format": {"type": "json_schema", "schema": schema}})
+
+
+def engine_schema(schema, protocol: str = "chat_completions", strict: bool = False):
+    """The schema the DeepInfer backend hands the engine for a request with `schema`."""
+    spy = SpyBackend()
+    response = post(spy, protocol, format_body(protocol, schema, strict))
+    assert response.status_code == 200, response.text
+    so_args = sampling_arguments(spy.list_requests[-1])["so_args"]
+    assert so_args["schema_type"] == "json"
+    return json.loads(so_args["schema"])
+
+
+# ---- schemas of a JSON answer
+
+
+TEXT = {"type": "string"}
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses", "messages"])
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "not_strict"])
+@pytest.mark.parametrize("pattern", [r"\bfoo\b", r"^\p{L}+$", r"^(a)\1$", "("],
+                         ids=["word_boundary", "any_letter", "backreference", "malformed"])
+def test_a_pattern_the_engine_cannot_compile_is_left_out(protocol: str, strict: bool, pattern: str) -> None:
+    """The engine ended such an answer at once: 200 with no text. DeepSeek's API answers, so only the pattern goes."""
+    schema = field({"type": "string", "pattern": pattern, "minLength": 2}, additionalProperties=False)
+    assert engine_schema(schema, protocol, strict) == field({"type": "string", "minLength": 2}, additionalProperties=False)
+
+
+def test_only_patterns_that_do_not_compile_are_left_out() -> None:
+    """In every place a schema can stand; a property called `pattern` and a value that looks like a schema are kept."""
+    bad, good = {"type": "string", "pattern": r"\bx"}, {"type": "string", "pattern": "^x+$"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "pattern": bad,
+            "a": {"type": "array", "items": bad},
+            "b": {"anyOf": [bad, good, {"type": "null"}]},
+            "c": {"$ref": "#/$defs/C"},
+            "d": {"const": {"pattern": r"\bx"}},
+        },
+        "$defs": {"C": {"type": "object", "additionalProperties": bad}},
+    }
+    expected = {
+        "type": "object",
+        "properties": {
+            "pattern": TEXT,
+            "a": {"type": "array", "items": TEXT},
+            "b": {"anyOf": [TEXT, good, {"type": "null"}]},
+            "c": {"$ref": "#/$defs/C"},
+            "d": {"const": {"pattern": r"\bx"}},
+        },
+        "$defs": {"C": {"type": "object", "additionalProperties": TEXT}},
+    }
+    assert engine_schema(schema) == expected
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        field({"$ref": "#/$defs/None"}),
+        field({"enum": []}),
+        field(False),
+        field({"type": "integer", "minimum": 5, "maximum": 1}),
+        {"type": "object", "patternProperties": {"(": TEXT}},
+        {"$schema": "http://json-schema.org/draft-07/schema#", **field({"type": "array", "items": [TEXT]})},
+    ],
+    ids=["ref_to_nothing", "empty_enum", "false", "empty_range", "pattern_properties", "items_list"],
+)
+def test_any_json_when_the_rest_does_not_compile_either(schema) -> None:
+    assert engine_schema(schema) == {}
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        field({"type": "string", "pattern": "^[0-9]{3}$"}),
+        field({"$ref": "#/$defs/M"}, **{"$defs": {"M": TEXT}}),
+        {"type": "object"},
+        True,
+    ],
+    ids=["pattern", "ref", "object", "true"],
+)
+def test_a_schema_that_compiles_reaches_the_engine_as_written(schema) -> None:
+    assert engine_schema(schema) == schema
+
+
+def test_json_object_still_takes_any_json() -> None:
+    spy = SpyBackend()
+    body = {"messages": [{"role": "user", "content": "json"}], "response_format": {"type": "json_object"}}
+    assert post(spy, "chat_completions", body).status_code == 200
+    assert spy.list_requests[-1].enforced_schema is None
+    assert sampling_arguments(spy.list_requests[-1])["so_args"]["schema"] == "{}"
+
+
+def test_a_schema_over_the_cache_limit_is_handled_alike() -> None:
+    bad = {"type": "string", "pattern": r"\bx", "description": "d" * OutputSchema.MAX_CACHED_CHARS}
+    assert engine_schema(field(bad)) == field({key: value for key, value in bad.items() if key != "pattern"})
+
+
+# ---- strict tools
+
+
+TOOLS = [
+    ("pick", {"type": "object", "properties": {
+        "colour": {"anyOf": [{"$ref": "#/$defs/Colour"}, {"type": "null"}]},
+        "count": {"type": "integer"},
+        "city": {"type": "object", "properties": {"name": {"enum": ["北京", "Paris"]}}, "required": ["name"],
+                 "additionalProperties": False},
+    }, "required": ["colour"], "additionalProperties": False, "$defs": {"Colour": {"enum": ["red", "a<b"]}}}),
+    ("say", {"type": "object", "properties": {"text": TEXT}, "required": ["text"]}),
+    ("ping", {"type": "object", "properties": {}}),
+]
+
+
+def chat_tools(strict=True, list_tools=TOOLS) -> list[dict]:
+    return [{"type": "function", "function": {"name": name, "description": "d", "strict": strict, "parameters": schema}}
+            for name, schema in list_tools]
+
+
+def responses_tools(strict=True) -> list[dict]:
+    return [{"type": "function", "name": name, "description": "d", "strict": strict, "parameters": schema}
+            for name, schema in TOOLS]
+
+
+def call_block(*list_calls: tuple[str, dict]) -> str:
+    """The tool-call block the V4.1 encoding renders for calls in the history, which is what the model writes."""
+    list_tool_calls = [
+        {"id": f"call_{index}", "type": "function", "function": {"name": name, "arguments": json.dumps(map_arguments)}}
+        for index, (name, map_arguments) in enumerate(list_calls)
+    ]
+    list_results = [{"role": "tool", "tool_call_id": call["id"], "content": "ok"} for call in list_tool_calls]
+    body = {"model": "DeepSeek-V4.1-Flash", "thinking": {"type": "disabled"}, "tools": chat_tools(None), "messages": [
+        {"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": list_tool_calls},
+        *list_results]}
+    conversation = ChatCompletionRequest(body).convert(ConversionOptions()).conversation
+    prompt = DeepseekV41Encoding().render_conversation(conversation).prompt
+    end = prompt.rindex(StrictTools.CALLS_END) + len(StrictTools.CALLS_END)
+    return prompt[prompt.rindex(f"\n\n{StrictTools.CALLS_BEGIN}", 0, end):end]
+
+
+@pytest.fixture(scope="module")
+def compiler() -> xgrammar.GrammarCompiler:
+    transformers = pytest.importorskip("transformers")
+    tokenizer = transformers.PreTrainedTokenizerFast(tokenizer_file=str(TOKENIZER_PATH), eos_token=END_OF_SENTENCE)
+    return xgrammar.GrammarCompiler(xgrammar.TokenizerInfo.from_huggingface(tokenizer, vocab_size=len(tokenizer)))
+
+
+def is_allowed(compiler: xgrammar.GrammarCompiler, grammar: str, text: str) -> bool:
+    """Whether the engine lets the model write `text` and end: compiled over the model's vocabulary, token by token."""
+    matcher = xgrammar.GrammarMatcher(compiler.compile_grammar(grammar))
+    [end_id] = TOKENIZER.encode(END_OF_SENTENCE)
+    return all(matcher.accept_token(token_id) for token_id in [*TOKENIZER.encode(text), end_id])
+
+
+@pytest.mark.parametrize(
+    ("list_calls", "is_accepted"),
+    [
+        ([("pick", {"colour": "red"})], True),
+        ([("pick", {"colour": "a<b", "count": -12, "city": {"name": "北京"}})], True),
+        ([("pick", {"colour": None})], True),
+        ([("say", {"text": 'a "quote", <b>tags</b> </ and\n\nlines'})], True),
+        ([("ping", {})], True),
+        ([("pick", {"colour": "red"}), ("say", {"text": "hi"}), ("ping", {})], True),
+        ([("pick", {"colour": "zebra"})], False),
+        ([("pick", {"colour": "red", "count": "three"})], False),
+        ([("pick", {"colour": "red", "count": 1.5})], False),
+        ([("pick", {"count": 3})], False),
+        ([("pick", {"colour": "red", "size": 1})], False),
+        ([("pick", {"colour": "red", "city": {"name": "Rome"}})], False),
+        ([("pick", {"colour": "red", "city": {"name": "Paris", "unit": "c"}})], False),
+        ([("ping", {"text": "hi"})], False),
+        ([("paint", {"colour": "red"})], False),
+        ([("say", {"text": "hi"}), ("pick", {"colour": "zebra"})], False),
+    ],
+    ids=["enum", "nested", "null", "text", "no_parameters", "three_calls", "enum_broken", "text_for_integer",
+         "number_for_integer", "required_missing", "undeclared", "nested_enum_broken", "nested_undeclared",
+         "undeclared_alone", "unknown_tool", "second_call_broken"],
+)
+def test_a_strict_call_must_meet_its_schema(compiler, list_calls, is_accepted: bool) -> None:
+    """The block as the encoding renders it, after text, alone, forced, and inside the block a prompt opened."""
+    tools, block = json.dumps(chat_tools()), call_block(*list_calls)
+    grammar = StrictTools.grammar(tools, StrictTools.START_TEXT, True)
+    assert is_allowed(compiler, grammar, block) == is_accepted
+    assert is_allowed(compiler, grammar, f"Let me see.{block}") == is_accepted
+    grammar = StrictTools.grammar(tools, StrictTools.START_CALLS, True)
+    assert is_allowed(compiler, grammar, block) == is_accepted
+    grammar = StrictTools.grammar(tools, StrictTools.START_INSIDE_CALLS, True)
+    assert is_allowed(compiler, grammar, block.removeprefix(f"\n\n{StrictTools.CALLS_BEGIN}")) == is_accepted
+
+
+def test_where_a_strict_answer_may_be_text(compiler) -> None:
+    """Text alone is an answer unless a call is forced; nothing follows the block; one call where calls are not
+    parallel."""
+    tools, text = json.dumps(chat_tools()), "a < b, <b>x</b> and </think"
+    one, two = call_block(("ping", {})), call_block(("ping", {}), ("ping", {}))
+    free = StrictTools.grammar(tools, StrictTools.START_TEXT, True)
+    forced = StrictTools.grammar(tools, StrictTools.START_CALLS, True)
+    single = StrictTools.grammar(tools, StrictTools.START_CALLS, False)
+    assert is_allowed(compiler, free, text) and not is_allowed(compiler, forced, text)
+    assert not is_allowed(compiler, free, f"{one} and more")
+    assert is_allowed(compiler, forced, two)
+    assert is_allowed(compiler, single, one) and not is_allowed(compiler, single, two)
+
+
+@pytest.mark.parametrize(
+    ("schema", "map_good", "map_bad"),
+    [
+        ({"$ref": "#/$defs/M", "$defs": {"M": field({"enum": ["x"]})}}, {"p": "x"}, {"p": "y"}),
+        ({"anyOf": [field({"const": "x"}), {"type": "object", "properties": {"q": TEXT}, "required": ["q"]}]},
+         {"q": "y"}, {"p": "y"}),
+        ({}, {"p": "y"}, None),
+        ({"properties": {"p": {"type": "string", "pattern": r"\bx"}, "n": {"type": "integer"}}, "type": "object"},
+         {"p": "y", "n": 1}, {"p": "y", "n": "1"}),
+        (field({"$ref": "#/$defs/None"}), {"p": "y"}, None),
+    ],
+    ids=["ref", "any_of", "empty", "bad_pattern", "ref_to_nothing"],
+)
+def test_strict_tools_with_unusual_schemas(compiler, schema, map_good, map_bad) -> None:
+    """What compiles of one tool's schema is enforced, and another tool's is not affected."""
+    tools = json.dumps(chat_tools(list_tools=[("odd", schema), *TOOLS]))
+    grammar = StrictTools.grammar(tools, StrictTools.START_TEXT, True)
+    assert is_allowed(compiler, grammar, call_block(("odd", map_good)))
+    assert map_bad is None or not is_allowed(compiler, grammar, call_block(("odd", map_bad)))
+    assert not is_allowed(compiler, grammar, call_block(("pick", {"colour": "zebra"})))
+
+
+def tool_request(protocol: str, tools: list[dict], is_thinking: bool, **map_extra):
+    """The request the backend gets for a body with `tools`."""
+    if protocol == "chat_completions":
+        body = {"messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "enabled" if is_thinking else "disabled"}}
+    else:
+        body = {"input": "hi", "reasoning": {"effort": "high" if is_thinking else "none"}}
+    spy = SpyBackend()
+    response = post(spy, protocol, {**body, "tools": tools, **map_extra})
+    assert response.status_code == 200, response.text
+    return spy.list_requests[-1]
+
+
+MAP_TOOLS = {"chat_completions": chat_tools, "responses": responses_tools}
+MAP_NAMED = {"chat_completions": {"type": "function", "function": {"name": "say"}},
+             "responses": {"type": "function", "name": "say"}}
+
+
+@pytest.mark.parametrize("is_thinking", [True, False], ids=["thinking", "no_thinking"])
+@pytest.mark.parametrize("protocol", list(MAP_TOOLS))
+@pytest.mark.parametrize("choice", ["auto", "required", "named"])
+def test_strict_tools_reach_the_engine_as_a_grammar(compiler, protocol: str, choice: str, is_thinking: bool) -> None:
+    """The grammar starts where the prompt ends: after the thinking block, and inside the tool-call block when a choice
+    forced outside thinking mode opened it. A named choice allows its tool alone."""
+    tool_choice = MAP_NAMED[protocol] if choice == "named" else choice
+    request = tool_request(protocol, MAP_TOOLS[protocol](), is_thinking, tool_choice=tool_choice)
+    expected = {"schema_type": "ebnf", "schema": request.tool_call_grammar}
+    if is_thinking:
+        expected["trigger_token_ids"] = [2]
+    assert sampling_arguments(request)["so_args"] == expected
+    opened = f"\n\n{StrictTools.CALLS_BEGIN}"
+    is_opened = request.list_token_ids[-len(TOKENIZER.encode(opened)):] == TOKENIZER.encode(opened)
+    assert is_opened == (choice != "auto" and not is_thinking)
+    for list_calls, is_accepted in (
+        ([("say", {"text": "hi"})], True),
+        ([("say", {"text": "hi", "size": 1})], False),
+        ([("pick", {"colour": "red"})], choice != "named"),
+    ):
+        text = call_block(*list_calls)
+        text = text.removeprefix(opened) if is_opened else text
+        assert is_allowed(compiler, request.tool_call_grammar, text) == is_accepted
+    assert is_allowed(compiler, request.tool_call_grammar, "Hello.") == (choice == "auto")
+
+
+@pytest.mark.parametrize("strict", [False, None], ids=["strict_off", "strict_left_out"])
+@pytest.mark.parametrize("protocol", list(MAP_TOOLS))
+def test_tools_that_are_not_strict_stay_free(protocol: str, strict) -> None:
+    request = tool_request(protocol, MAP_TOOLS[protocol](strict), False)
+    assert request.tool_call_grammar is None
+    assert "so_args" not in sampling_arguments(request)
+
+
+def test_strict_tools_with_tool_choice_none_stay_free() -> None:
+    request = tool_request("chat_completions", chat_tools(), False, tool_choice="none")
+    assert request.tool_call_grammar is None
+
+
+def test_parallel_tool_calls_false_holds_a_forced_strict_choice_to_one_call(compiler) -> None:
+    request = tool_request("chat_completions", chat_tools(), True, tool_choice="required", parallel_tool_calls=False)
+    assert is_allowed(compiler, request.tool_call_grammar, call_block(("ping", {})))
+    assert not is_allowed(compiler, request.tool_call_grammar, call_block(("ping", {}), ("ping", {})))
+
+
+def test_the_prompt_of_strict_tools_is_that_of_the_same_tools_without() -> None:
+    list_prompts = [tool_request("chat_completions", chat_tools(strict), False).list_token_ids for strict in (True, False)]
+    assert list_prompts[0] == list_prompts[1]
+
+
+@pytest.mark.parametrize("schema", [{}, True, {"$ref": "#/$defs/M", "$defs": {"M": {"type": "object"}}},
+                                    {"type": ["object", "null"]}], ids=["empty", "true", "ref", "object_or_null"])
+@pytest.mark.parametrize("strict", [True, False], ids=["strict", "not_strict"])
+def test_tools_without_a_top_level_object_type_are_served(schema, strict: bool) -> None:
+    """DeepSeek's API takes these; the recipe refused them with a 400."""
+    request = tool_request("chat_completions", chat_tools(strict, [("odd", schema)]), False)
+    assert (request.tool_call_grammar is not None) == strict
+
+
+def test_the_same_tools_are_turned_into_a_grammar_once() -> None:
+    tools = json.dumps(chat_tools(list_tools=[("once", {"type": "object"})]))
+    assert StrictTools.grammar(tools, StrictTools.START_TEXT, True) is StrictTools.grammar(tools, StrictTools.START_TEXT, True)
+
+
+def test_a_tool_list_too_long_to_enforce_is_served_free() -> None:
+    long = {"type": "object", "description": "d" * StrictTools.MAX_CHARS}
+    assert tool_request("chat_completions", chat_tools(list_tools=[("long", long)]), False).tool_call_grammar is None
+
+
+def test_the_service_modules_do_not_bring_the_grammar_library() -> None:
+    """A rank process imports them before it sets up its environment, and the library imports torch."""
+    code = "import sys, deepinfer_server.__main__; sys.exit('xgrammar' in sys.modules or 'torch' in sys.modules)"
+    subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], check=True)

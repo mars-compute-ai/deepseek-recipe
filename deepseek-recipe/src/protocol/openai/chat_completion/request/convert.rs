@@ -680,6 +680,26 @@ mod tests {
             }),
             serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
             serde_json::json!({"type": "object"}),
+            // A malformed pattern and a reference to nothing are the
+            // backend's to leave out.
+            field(serde_json::json!({"type": "string", "pattern": "("})),
+            serde_json::json!({"type": "object", "patternProperties": {"(": {"type": "string"}}}),
+            field(serde_json::json!({"$ref": "#/$defs/None"})),
+            field(serde_json::json!({"$ref": "https://example.com/none.json"})),
+            // Another draft, and an unknown one.
+            serde_json::json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {"p": {"type": "array", "items": [{"type": "string"}]}},
+            }),
+            serde_json::json!({"$schema": "https://example.com/none", "type": "object"}),
+            // No `type: "object"` at the top level.
+            serde_json::json!({}),
+            serde_json::json!(true),
+            serde_json::json!({"properties": {"a": {"type": "string"}}}),
+            serde_json::json!({"type": ["object", "null"]}),
+            serde_json::json!({"$ref": "#/$defs/M", "$defs": {"M": {"type": "object"}}}),
+            serde_json::json!({"anyOf": [{"type": "object"}, {"type": "object", "required": ["a"]}]}),
         ];
         for schema in &schemas {
             for as_tool in [false, true] {
@@ -699,7 +719,11 @@ mod tests {
         let field = |field: serde_json::Value| serde_json::json!({"type": "object", "properties": {"p": field}});
         let schemas = [
             field(serde_json::json!({"type": "strin"})),
-            field(serde_json::json!({"$ref": "#/$defs/None"})),
+            field(serde_json::json!({"$ref": 5})),
+            field(serde_json::json!({"type": "string", "pattern": 5})),
+            field(serde_json::json!({"type": "array", "items": [{"type": "string"}]})),
+            serde_json::json!([]),
+            serde_json::json!({"$schema": 5, "type": "object"}),
             serde_json::json!({
                 "type": "object", "properties": {"p": {"type": "string"}}, "required": ["p", "p"],
             }),
@@ -718,14 +742,23 @@ mod tests {
     }
 
     #[test]
-    fn strict_tool_parameters_must_be_an_object_schema() {
-        assert_eq!(
-            convert_schema(&serde_json::json!({"type": "string"}), Some(true), true),
-            Err(
-                "Invalid schema for function 'f': schema must be a JSON Schema of 'type: \
-                 \"object\"', got 'type: \"string\"'."
-                    .to_owned()
-            )
-        );
+    fn tool_parameters_whose_type_is_not_an_object_are_rejected() {
+        for (schema, schema_type) in [
+            (serde_json::json!({"type": "string"}), "\"string\""),
+            (
+                serde_json::json!({"type": ["array", "null"]}),
+                "[\"array\",\"null\"]",
+            ),
+        ] {
+            for strict in [Some(true), None] {
+                assert_eq!(
+                    convert_schema(&schema, strict, true),
+                    Err(format!(
+                        "Invalid schema for function 'f': schema must be a JSON Schema of 'type: \
+                         \"object\"', got 'type: {schema_type}'."
+                    ))
+                );
+            }
+        }
     }
 }

@@ -21,6 +21,14 @@ minor version can contain incompatible changes.
   other keywords, so the output constraint was invalid or too loose. A strict
   schema that is not a valid JSON Schema now gets the error message of a
   non-strict one.
+- **Schemas are checked as DeepSeek's API checks them.** Conversion validates
+  a schema against the JSON Schema meta-schema only. It now accepts a regular
+  expression that does not compile, a `$ref` that finds no target, and an
+  unknown `$schema`, in function tools and in `json_schema` formats. The output
+  constraint holds such a schema as written, so a backend must be ready for one
+  that its constrained decoding cannot compile. Function tools also accept a
+  schema without `type: "object"` at its top level, such as `{}`, a `$ref`, or
+  an `anyOf`; a top-level `type` that does not allow `object` is still an error.
 
 ## 0.2.0 - 2026-10-20
 

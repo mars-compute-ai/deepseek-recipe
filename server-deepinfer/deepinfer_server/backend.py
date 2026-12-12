@@ -32,7 +32,9 @@ class GenerationRequest:
             than zero, and only for a backend that applies them; `logit_bias` is never among them, as DeepSeek's API
             ignores it
         tool_call_grammar: the EBNF the answer after the thinking block must follow when thinking mode forces a tool
-            call (`forced_tools`); it takes the place of any other constraint
+            call (`forced_tools`) or the tools are strict (`output_schema`); it takes the place of any other constraint
+        enforced_schema: what the engine can enforce of a JSON constraint's schema (`output_schema`), decoded under in
+            its place; None when the constraint has no schema
     """
 
     request_id: str
@@ -48,6 +50,7 @@ class GenerationRequest:
     sampling_adjustments: dict | None = None
     ignore_eos: bool = False
     tool_call_grammar: str | None = None
+    enforced_schema: str | None = None
 
     def resolve_output_constraint(self) -> OutputConstraint | None:
         """The constraint the backend decodes under: the conversion's, else the one the service adds."""

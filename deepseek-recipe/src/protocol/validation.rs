@@ -199,9 +199,12 @@ pub(super) fn unknown_named_tool(name: &str) -> ConversionError {
 
 /// Validate the parameter schema of a tool.
 ///
-/// The schema must be a valid JSON Schema that declares `type: "object"`.
-/// `strict: true` changes neither the check nor the schema: DeepSeek's API
-/// also accepts the same schemas in both modes and renders them as written.
+/// The schema must be a valid JSON Schema, and a `type` at its top level must
+/// allow `object`: the arguments of a call are always an object. A schema
+/// without a top-level `type`, such as `{}`, a `$ref`, or an `anyOf`, passes, as
+/// on DeepSeek's API. `strict: true` changes neither the check nor the schema:
+/// DeepSeek's API also accepts the same schemas in both modes and renders them
+/// as written.
 pub(super) fn validate_tool_parameters(
     name: &str,
     parameters: &serde_json::Value,
@@ -209,8 +212,13 @@ pub(super) fn validate_tool_parameters(
     validate_schema(parameters).map_err(|err| {
         ConversionError::bad_request(format!("Invalid schema for function '{name}': {err}"))
     })?;
-    let schema_type = parameters.get("type").unwrap_or(&serde_json::Value::Null);
-    if schema_type != "object" {
+    let allows_object = match parameters.get("type") {
+        None => true,
+        Some(serde_json::Value::Array(types)) => types.iter().any(|name| name == "object"),
+        Some(schema_type) => schema_type == "object",
+    };
+    if !allows_object {
+        let schema_type = &parameters["type"];
         return Err(ConversionError::bad_request(format!(
             "Invalid schema for function '{name}': schema must be a JSON Schema of 'type: \
              \"object\"', got 'type: {schema_type}'."
