@@ -22,15 +22,13 @@
 //! either format during inference, belongs to the caller. Conversion selects
 //! the output constraint in [`InferenceOptions::output_constraint`]: a tool
 //! call block when tools are present and the tool choice is not `none`,
-//! otherwise the JSON, JSON Schema, or regex of `response_format`; a strict
-//! `json_schema` gives the constraint its normalized schema. With such a tool
-//! choice, conversion rejects tools that mix strict and non-strict definitions,
-//! and any `response_format`, including `text`, beside strict tools. Conversion
-//! normalizes
-//! the parameters of a function tool with `strict: true` as strict tool
-//! parameters and passes the flag through; enforcement during inference belongs
-//! to the caller. A final assistant message with `prefix: true` is continued
-//! instead of answered. Conversion resolves the model version through
+//! otherwise the JSON, JSON Schema, or regex of `response_format`. With such a
+//! tool choice, conversion rejects tools that mix strict and non-strict
+//! definitions, and any `response_format`, including `text`, beside strict
+//! tools. Conversion keeps a schema as written, with `strict: true` or without,
+//! and passes the flag of a function tool through; enforcement during inference
+//! belongs to the caller. A final assistant message with `prefix: true` is
+//! continued instead of answered. Conversion resolves the model version through
 //! [`ConversionOptions::model_versions_by_name`]; inference execution and tool
 //! execution belong to the caller.
 //!

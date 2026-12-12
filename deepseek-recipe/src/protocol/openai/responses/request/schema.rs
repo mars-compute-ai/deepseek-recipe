@@ -246,10 +246,8 @@ pub struct ResponsesTextConfig {
 pub enum ResponsesTextFormat {
     #[default]
     Text,
-    /// A JSON Schema rendered into the prompt as written. With `strict: true`,
-    /// conversion also checks the schema with the normalization of strict tool
-    /// parameters and rejects it on failure. `name` and `description` are
-    /// ignored.
+    /// A JSON Schema rendered into the prompt as written. `name`,
+    /// `description`, and `strict` are ignored.
     JsonSchema {
         name: String,
         schema: serde_json::Value,
@@ -325,9 +323,9 @@ pub struct ResponsesFunctionTool {
     pub name: String,
     pub description: Option<String>,
     pub parameters: Option<serde_json::Value>,
-    /// With `true`, conversion normalizes [`parameters`](Self::parameters) as
-    /// strict tool parameters. Conversion passes the flag through in the tool
-    /// definition; enforcement during inference belongs to the caller.
+    /// Conversion passes the flag through in the tool definition and keeps
+    /// [`parameters`](Self::parameters) as written; enforcement during inference
+    /// belongs to the caller.
     pub strict: Option<bool>,
 }
 

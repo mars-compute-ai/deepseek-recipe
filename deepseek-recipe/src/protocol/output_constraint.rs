@@ -8,9 +8,8 @@ use crate::request::{ConversionError, OutputConstraint};
 /// Select the output constraint of a converted request. Whether the backend
 /// applies it is the caller's decision.
 ///
-/// `tools` and `tool_choice` are the converted client tools. `response_format`
-/// is the format for the constraint: a strict `json_schema` carries its
-/// normalized schema here, while the conversation keeps the schema as written.
+/// `tools` and `tool_choice` are the converted client tools, and
+/// `response_format` is the format of the conversation.
 /// `has_response_format` is whether the request specified a response format at
 /// all, including `text` in Chat Completions.
 ///

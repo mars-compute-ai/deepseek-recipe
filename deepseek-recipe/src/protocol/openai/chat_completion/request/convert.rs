@@ -106,32 +106,17 @@ impl ProtocolRequest for ChatCompletionRequest {
             self.stream_options.as_ref(),
         )?;
         let has_response_format = self.response_format.is_some();
-        let (response_format, constraint_format) = match self.response_format {
-            Some(ChatCompletionResponseFormat::JsonObject) => {
-                (ResponseFormat::JsonObject, ResponseFormat::JsonObject)
-            }
+        let response_format = match self.response_format {
+            Some(ChatCompletionResponseFormat::JsonObject) => ResponseFormat::JsonObject,
             Some(ChatCompletionResponseFormat::JsonSchema { json_schema }) => {
-                let constraint_schema =
-                    validate_response_schema(&json_schema.schema, json_schema.strict)?;
-                (
-                    ResponseFormat::JsonSchema(json_schema.schema),
-                    ResponseFormat::JsonSchema(constraint_schema),
-                )
+                validate_response_schema(&json_schema.schema)?;
+                ResponseFormat::JsonSchema(json_schema.schema)
             }
-            Some(ChatCompletionResponseFormat::Regex { regex }) => (
-                ResponseFormat::Regex(regex.clone()),
-                ResponseFormat::Regex(regex),
-            ),
-            Some(ChatCompletionResponseFormat::Text) | None => {
-                (ResponseFormat::Text, ResponseFormat::Text)
-            }
+            Some(ChatCompletionResponseFormat::Regex { regex }) => ResponseFormat::Regex(regex),
+            Some(ChatCompletionResponseFormat::Text) | None => ResponseFormat::Text,
         };
-        let output_constraint = resolve_output_constraint(
-            &tools,
-            tool_choice,
-            &constraint_format,
-            has_response_format,
-        )?;
+        let output_constraint =
+            resolve_output_constraint(&tools, tool_choice, &response_format, has_response_format)?;
         let mut inference_options = RawInferenceOptions {
             thinking_mode,
             n: self.n,
@@ -589,6 +574,7 @@ fn validate_api_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::OutputConstraint;
 
     #[test]
     fn billing_headers_are_stripped_from_system_content() {
@@ -607,5 +593,139 @@ mod tests {
         );
         assert_eq!(strip("x-anthropic-billing-header: a"), "");
         assert_eq!(strip("system"), "system");
+    }
+
+    /// Convert a request that carries `schema` as a `json_schema` response
+    /// format, or as the parameters of the function `f`, and return the schema
+    /// of the prompt and the schema of the output constraint.
+    fn convert_schema(
+        schema: &serde_json::Value,
+        strict: Option<bool>,
+        as_tool: bool,
+    ) -> Result<(serde_json::Value, serde_json::Value), String> {
+        let mut body = serde_json::json!({
+            "model": "DeepSeek-V4.1-Flash",
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"},
+        });
+        if as_tool {
+            body["tools"] = serde_json::json!([{
+                "type": "function",
+                "function": {"name": "f", "strict": strict, "parameters": schema},
+            }]);
+        } else {
+            body["response_format"] = serde_json::json!({
+                "type": "json_schema",
+                "json_schema": {"name": "r", "strict": strict, "schema": schema},
+            });
+        }
+        let request: ChatCompletionRequest =
+            serde_json::from_value(body).expect("the request deserializes");
+        let converted = request
+            .convert(ConversionOptions::new())
+            .map_err(|err| err.to_string())?;
+        let prompt = if as_tool {
+            converted.conversation.tools[0].parameters.clone()
+        } else {
+            match converted.conversation.response_format {
+                ResponseFormat::JsonSchema(schema) => schema,
+                other => panic!("unexpected response format {other:?}"),
+            }
+        };
+        let constraint = match converted.inference_options.output_constraint {
+            Some(OutputConstraint::Json {
+                schema: Some(schema),
+            }) => schema,
+            Some(OutputConstraint::ToolCalls { tools, .. }) => tools[0].parameters.clone(),
+            other => panic!("unexpected output constraint {other:?}"),
+        };
+        Ok((prompt, constraint))
+    }
+
+    /// Schemas of common generators and of hand-written requests that
+    /// DeepSeek's API accepts with `strict: true`.
+    #[test]
+    fn strict_schemas_are_used_as_written() {
+        let field = |field: serde_json::Value| {
+            serde_json::json!({
+                "type": "object",
+                "properties": {"p": field},
+                "required": ["p"],
+                "additionalProperties": false,
+                "$defs": {"M": {"type": "object", "properties": {"q": {"type": "string"}}}},
+            })
+        };
+        let schemas = [
+            // A nested model, and an optional one: the definitions stay.
+            field(serde_json::json!({"$ref": "#/$defs/M"})),
+            field(serde_json::json!({"anyOf": [{"$ref": "#/$defs/M"}, {"type": "null"}]})),
+            field(serde_json::json!({"allOf": [{"$ref": "#/$defs/M"}]})),
+            // `anyOf` members and fields without a `type`.
+            field(serde_json::json!({"anyOf": [{"enum": ["a", "b"]}, {"type": "null"}]})),
+            field(serde_json::json!({"anyOf": [{"const": "a"}, {}]})),
+            field(serde_json::json!({"enum": ["a", "b"]})),
+            // Keywords that limit the value stay.
+            field(serde_json::json!({"type": "string", "const": "a"})),
+            field(serde_json::json!({"type": "string", "format": "date-time", "minLength": 2})),
+            field(serde_json::json!({"type": "integer", "enum": [1, 2], "default": 1})),
+            field(serde_json::json!({"type": "array", "minItems": 3, "uniqueItems": true})),
+            field(serde_json::json!({"type": "object"})),
+            // Optional and additional properties stay optional and allowed.
+            serde_json::json!({
+                "title": "Args",
+                "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
+                "required": ["a"],
+                "additionalProperties": true,
+                "type": "object",
+            }),
+            serde_json::json!({"type": "object", "properties": {"a": {"type": "string"}}}),
+            serde_json::json!({"type": "object"}),
+        ];
+        for schema in &schemas {
+            for as_tool in [false, true] {
+                for strict in [Some(true), Some(false), None] {
+                    let (prompt, constraint) = convert_schema(schema, strict, as_tool)
+                        .unwrap_or_else(|err| panic!("{schema} is rejected: {err}"));
+                    // As text, because the prompt also keeps the key order.
+                    assert_eq!(prompt.to_string(), schema.to_string());
+                    assert_eq!(constraint.to_string(), schema.to_string());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_schemas_are_rejected_alike_with_and_without_strict() {
+        let field = |field: serde_json::Value| serde_json::json!({"type": "object", "properties": {"p": field}});
+        let schemas = [
+            field(serde_json::json!({"type": "strin"})),
+            field(serde_json::json!({"$ref": "#/$defs/None"})),
+            serde_json::json!({
+                "type": "object", "properties": {"p": {"type": "string"}}, "required": ["p", "p"],
+            }),
+        ];
+        for schema in &schemas {
+            for (as_tool, prefix) in [
+                (false, "Invalid json schema: "),
+                (true, "Invalid schema for function 'f': "),
+            ] {
+                let error = convert_schema(schema, Some(true), as_tool)
+                    .expect_err("the schema is rejected");
+                assert!(error.starts_with(prefix), "{error}");
+                assert_eq!(convert_schema(schema, None, as_tool), Err(error));
+            }
+        }
+    }
+
+    #[test]
+    fn strict_tool_parameters_must_be_an_object_schema() {
+        assert_eq!(
+            convert_schema(&serde_json::json!({"type": "string"}), Some(true), true),
+            Err(
+                "Invalid schema for function 'f': schema must be a JSON Schema of 'type: \
+                 \"object\"', got 'type: \"string\"'."
+                    .to_owned()
+            )
+        );
     }
 }
