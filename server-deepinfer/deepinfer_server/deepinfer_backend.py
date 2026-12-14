@@ -337,6 +337,13 @@ class DeepInferBackend(InferenceBackend):
         return self._is_serving_sampling_adjustments
 
     SET_SAMPLING_ADJUSTMENT_FIELDS = {"presence_penalty", "frequency_penalty"}
+    EXTENDED_FIELDS = frozenset({
+        "top_k", "min_p", "logit_bias", "repetition_penalty", "prompt_ids", "reasoning_budget", "reasoning_end_id"
+    })
+
+    def serves_extended_sampling(self) -> bool:
+        return (self.serves_sampling_adjustments() and self.EXTENDED_FIELDS <= self._sampling_fields
+                and len(self._list_thinking_end_ids) == 1)
 
     def _detect_sampling_adjustments(self) -> bool:
         switch = os.environ.get("DEEPINFER_SAMPLING_PENALTIES", "0").lower()
@@ -354,6 +361,7 @@ class DeepInferBackend(InferenceBackend):
                             set_args = {arg.arg for arg in item.args.args + item.args.kwonlyargs}
         except (OSError, SyntaxError):
             pass
+        self._sampling_fields = set_args
         is_serving = self.SET_SAMPLING_ADJUSTMENT_FIELDS <= set_args
         if not is_serving:
             logging.getLogger(self.LOGGER_NAME).warning(
@@ -855,7 +863,7 @@ class DeepInferBackend(InferenceBackend):
 
         `presence_penalty` and `frequency_penalty` are sent when the service set them (`request.sampling_adjustments`,
         only for a DeepInfer that applies them); otherwise the service has already refused a non-zero one with a 400.
-        `logit_bias` never is: DeepSeek's API ignores it.
+        Flash 1214 can also supply bias, sampling filters and a thinking budget.
         """
         options = request.inference_options
         map_sampling = {
@@ -872,6 +880,12 @@ class DeepInferBackend(InferenceBackend):
             map_sampling["ignore_eos"] = True
         if request.sampling_adjustments:
             map_sampling.update(request.sampling_adjustments)
+            if not request.starts_in_reasoning:
+                map_sampling.pop("reasoning_budget", None)
+            elif "reasoning_budget" in map_sampling:
+                map_sampling["reasoning_end_id"] = self._list_thinking_end_ids[0]
+            if map_sampling.get("repetition_penalty", 1.0) != 1.0:
+                map_sampling["prompt_ids"] = sorted({int(token) for token in request.list_token_ids if 0 <= token < 129280})
         constraint = request.resolve_output_constraint()
         if request.tool_call_grammar is not None:
             map_so_args = {"schema_type": "ebnf", "schema": request.tool_call_grammar}

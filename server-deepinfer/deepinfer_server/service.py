@@ -1222,8 +1222,7 @@ class Service:
 
         - Chat `presence_penalty`, `frequency_penalty`: the recipe range-checks them and drops them. A backend that
           applies them gets them (`_sampling_adjustments`); otherwise a non-zero penalty is refused rather than
-          ignored, as log probabilities are. `logit_bias` is not checked here: DeepSeek's API takes it in any shape
-          and with any value and applies none of it (logit_bias probe of 12-04), so it is accepted and never sent.
+          ignored, as log probabilities are. Only Flash 1214 validates and forwards `logit_bias`.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
         - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it. The
           schema deliberately stays out of the prompt: DeepSeek's API does not count it as input (32 tokens, not 166).
@@ -1231,6 +1230,8 @@ class Service:
         """
         if protocol.name == "chat_completions":
             list_markers = [b'"presence_penalty"', b'"frequency_penalty"', b'"ignore_eos"']
+            if self._config.served_model_name == "deepseek-v4.1-flash-1214":
+                list_markers.extend(f'"{name}"'.encode() for name in self.EXTENDED_CONTROLS)
         elif protocol.name == "messages":
             list_markers = [b'"temperature"', b'"output_config"']
         else:
@@ -1259,13 +1260,56 @@ class Service:
                 raise ServiceError(self.MESSAGES_TEMPERATURE_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
         return map_body
 
+    EXTENDED_CONTROLS = ("top_k", "min_p", "logit_bias", "repetition_penalty", "reasoning_budget_tokens", "custom_params")
+
+    def _extended_sampling(self, map_body: dict) -> dict:
+        map_adjustments = {}
+
+        def invalid(field: str) -> None:
+            raise ServiceError("Invalid sampling control: " + field, self.STATUS_BAD_REQUEST, "invalid_request_error", param=field)
+
+        for field, minimum, maximum in (("top_k", -1, 2147483647), ("min_p", 0, 1), ("repetition_penalty", 0.000001, 1000000)):
+            value = map_body.get(field)
+            if value is None:
+                continue
+            if type(value) not in (int, float) or not minimum <= value <= maximum:
+                invalid(field)
+            if field == "top_k":
+                if type(value) is not int:
+                    invalid(field)
+                value = value or -1
+            map_adjustments[field] = value
+        bias = map_body.get("logit_bias")
+        if bias is not None:
+            if not isinstance(bias, dict) or len(bias) > 300:
+                invalid("logit_bias")
+            for token, value in bias.items():
+                if (not token.isascii() or not token.isdigit() or len(token) > 6 or int(token) >= 129280
+                        or type(value) not in (int, float) or not -100 <= value <= 100):
+                    invalid("logit_bias")
+            map_adjustments["logit_bias"] = bias
+        budget = map_body.get("reasoning_budget_tokens")
+        custom = map_body.get("custom_params")
+        if budget is None and isinstance(custom, dict) and "thinking_budget" in custom:
+            if type(custom["thinking_budget"]) is not int or custom["thinking_budget"] < 0:
+                invalid("custom_params.thinking_budget")
+            budget = custom["thinking_budget"] + 1
+        if budget is not None:
+            if type(budget) is not int or budget < 0:
+                invalid("reasoning_budget_tokens")
+            map_adjustments["reasoning_budget"] = min(budget, 32768)
+        if map_adjustments and not self._backend.serves_extended_sampling():
+            raise ServiceError("Backend does not support extended sampling", self.STATUS_BAD_REQUEST, "invalid_request_error")
+        return map_adjustments
+
     def _sampling_adjustments(self, protocol: Protocol, map_body: dict) -> dict | None:
-        """Chat's penalties for the backend, when it applies them: only those set to something other than zero, so a
-        request without them reaches the engine exactly as before. `logit_bias` is never among them: DeepSeek's API
-        ignores it, and applying it would make the output differ from the vendor's."""
-        if protocol.name != "chat_completions" or not map_body or not self._backend.serves_sampling_adjustments():
+        if protocol.name != "chat_completions" or not map_body:
             return None
         map_adjustments = {}
+        if self._config.served_model_name == "deepseek-v4.1-flash-1214":
+            map_adjustments = self._extended_sampling(map_body)
+        if not self._backend.serves_sampling_adjustments():
+            return None
         for name in ("presence_penalty", "frequency_penalty"):
             value = map_body.get(name)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value != 0:

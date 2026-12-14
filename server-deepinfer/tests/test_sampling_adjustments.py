@@ -4,7 +4,10 @@ and never handed over, as DeepSeek's API ignores it (logit_bias probe of 12-04; 
 
 import logging
 import types
+from dataclasses import replace
+
 import pytest
+import test_guards
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import MockBackend
 from deepinfer_server.deepinfer_backend import DeepInferBackend
@@ -22,6 +25,9 @@ class SpyBackend(MockBackend):
         super().__init__(tokenizer=TOKENIZER, token_interval_seconds=0.0, is_serving_sampling_adjustments=is_serving)
         self.list_requests: list[GenerationRequest] = []
 
+    def serves_extended_sampling(self) -> bool:
+        return self.serves_sampling_adjustments()
+
     async def generate(self, request: GenerationRequest):
         self.list_requests.append(request)
         async for chunk in super().generate(request):
@@ -29,8 +35,44 @@ class SpyBackend(MockBackend):
 
 
 def chat(backend, **map_extra):
-    body = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}], **map_extra}
+    body = {"model": test_guards.MODEL, "messages": [{"role": "user", "content": "hi"}], **map_extra}
     return make_client(backend).post(MAP_PATHS["chat_completions"], json=body)
+
+
+def test_flash_controls(monkeypatch, tmp_path):
+    spy = SpyBackend(is_serving=True)
+    controls = {"top_k": 2, "min_p": 0.4, "repetition_penalty": 1.2, "logit_bias": {"35": -5}}
+    assert chat(spy, **controls, custom_params={"thinking_budget": 3}).status_code == 200
+    assert spy.list_requests[-1].sampling_adjustments is None
+    monkeypatch.setattr(test_guards, "MODEL", "deepseek-v4.1-flash-1214")
+    assert chat(spy, **controls, custom_params={"thinking_budget": 3}).status_code == 200
+    request = spy.list_requests[-1]
+    assert request.sampling_adjustments == {**controls, "reasoning_budget": 4}
+    backend = stand_in_backend(tmp_path, has_fields=True)
+    backend._list_thinking_end_ids = [7]
+    monkeypatch.setenv("DEEPINFER_SAMPLING_PENALTIES", "1")
+    assert not backend.serves_extended_sampling()
+    backend._sampling_fields.update(DeepInferBackend.EXTENDED_FIELDS)
+    assert backend.serves_extended_sampling()
+    assert chat(spy, reasoning_budget_tokens=8, custom_params={"thinking_budget": 3}).status_code == 200
+    assert spy.list_requests[-1].sampling_adjustments == {"reasoning_budget": 8}
+    args = backend._sampling_arguments(replace(request, starts_in_reasoning=True, list_token_ids=[35, 35, 129280]))
+    assert args["prompt_ids"] == [35]
+    assert args["reasoning_end_id"] == 7 and args["reasoning_budget"] == 4
+    args = backend._sampling_arguments(replace(request, starts_in_reasoning=False))
+    assert "reasoning_budget" not in args and "reasoning_end_id" not in args
+    assert chat(SpyBackend(False), min_p=0.4).status_code == 400
+
+
+@pytest.mark.parametrize("options", [
+    {"top_k": True}, {"min_p": 1.1}, {"repetition_penalty": 0}, {"logit_bias": {"129280": 1}},
+    {"logit_bias": []}, {"reasoning_budget_tokens": -1}, {"custom_params": {"thinking_budget": -1}},
+])
+def test_invalid_flash_controls(monkeypatch, options):
+    monkeypatch.setattr(test_guards, "MODEL", "deepseek-v4.1-flash-1214")
+    spy = SpyBackend(True)
+    assert chat(spy, **options).status_code == 400
+    assert not spy.list_requests
 
 
 @pytest.mark.parametrize("options,expected", [({}, False), ({"ignore_eos": False}, False), ({"ignore_eos": True}, True)])
