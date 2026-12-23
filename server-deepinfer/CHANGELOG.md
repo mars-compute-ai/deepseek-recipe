@@ -135,6 +135,9 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Fixed
 
+- **`deepseek-v4.1-flash` takes the extended Chat sampling controls too** (`top_k`, `min_p`, `logit_bias`,
+  `repetition_penalty`, `reasoning_budget_tokens`, `custom_params.thinking_budget`), as the server running under that
+  name already does from an edit that was not in the repository. Before, only `deepseek-v4.1-flash-1214` did.
 - **A strict schema is used as written**, as on DeepSeek's API, in Chat and Responses, for `json_schema` formats and
   for function tools. A schema with a field that is a `$ref` into `$defs`, which Pydantic and the OpenAI SDK write for
   a nested model, was answered 200 with an empty text: the service dropped `$defs`, so the engine got a schema it could

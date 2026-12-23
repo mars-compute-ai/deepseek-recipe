@@ -1222,7 +1222,7 @@ class Service:
 
         - Chat `presence_penalty`, `frequency_penalty`: the recipe range-checks them and drops them. A backend that
           applies them gets them (`_sampling_adjustments`); otherwise a non-zero penalty is refused rather than
-          ignored, as log probabilities are. Only Flash 1214 validates and forwards `logit_bias`.
+          ignored, as log probabilities are. Only EXTENDED_CONTROLS_MODELS validate and forward `logit_bias`.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
         - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it. The
           schema deliberately stays out of the prompt: DeepSeek's API does not count it as input (32 tokens, not 166).
@@ -1230,7 +1230,7 @@ class Service:
         """
         if protocol.name == "chat_completions":
             list_markers = [b'"presence_penalty"', b'"frequency_penalty"', b'"ignore_eos"']
-            if self._config.served_model_name == "deepseek-v4.1-flash-1214":
+            if self._config.served_model_name in self.EXTENDED_CONTROLS_MODELS:
                 list_markers.extend(f'"{name}"'.encode() for name in self.EXTENDED_CONTROLS)
         elif protocol.name == "messages":
             list_markers = [b'"temperature"', b'"output_config"']
@@ -1260,6 +1260,8 @@ class Service:
                 raise ServiceError(self.MESSAGES_TEMPERATURE_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
         return map_body
 
+    # the served names whose Chat requests may set EXTENDED_CONTROLS
+    EXTENDED_CONTROLS_MODELS = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash")
     EXTENDED_CONTROLS = ("top_k", "min_p", "logit_bias", "repetition_penalty", "reasoning_budget_tokens", "custom_params")
 
     def _extended_sampling(self, map_body: dict) -> dict:
@@ -1306,7 +1308,7 @@ class Service:
         if protocol.name != "chat_completions" or not map_body:
             return None
         map_adjustments = {}
-        if self._config.served_model_name == "deepseek-v4.1-flash-1214":
+        if self._config.served_model_name in self.EXTENDED_CONTROLS_MODELS:
             map_adjustments = self._extended_sampling(map_body)
         if not self._backend.serves_sampling_adjustments():
             return None
