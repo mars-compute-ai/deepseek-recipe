@@ -982,3 +982,91 @@ def test_logprobs_refused_where_a_rank_returns_too_few_alternatives(monkeypatch:
     finally:
         for process in backend._list_processes:
             process.kill()
+
+
+def test_rank_fails_one_request_when_the_engine_raises_while_adding_it_and_keeps_running(run_rank) -> None:
+    """12-08 01:34Z: a prefix-cache load raised inside add_request and the prompt rank exited, failing every request on it.
+
+    Any exception but ValueError now ends that request as ENGINE_ABORTED; the rank goes on with the next one.
+    """
+    harness = run_rank()
+    add_request = harness.engine.add_request
+
+    def failing_add_request(user_id, request_id, *args, **kwargs):
+        if request_id == "r1":
+            raise RuntimeError("staging buffer has no free block slot for a load")
+        return add_request(user_id, request_id, *args, **kwargs)
+
+    harness.engine.add_request = failing_add_request
+    harness.inbox.put(add_command("r1"))
+    harness.inbox.put(add_command("r2"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r2")
+    list_events = harness.events(lambda event: isinstance(event, TokenEvent) and event.request_id == "r1")
+    end = next(event for event in list_events if isinstance(event, TokenEvent) and event.request_id == "r1")
+    assert (end.is_finished, end.finish_reason, end.token_id) == (True, EngineRank.FINISH_ENGINE_ABORTED, None)
+    assert "staging buffer" in end.detail
+    assert harness.thread.is_alive()
+
+
+def test_rank_keeps_running_when_an_abort_fails(run_rank) -> None:
+    """12-08 02:45Z: the engine raised inside abort_request and the prompt rank exited; now the failed abort is logged."""
+    harness = run_rank()
+
+    def failing_abort(request_id):
+        raise RuntimeError("block is not allocated")
+
+    harness.inbox.put(add_command("r1"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r1")
+    harness.engine.abort_request = failing_abort
+    harness.inbox.put(AbortCommand(request_id="r1"))
+    harness.inbox.put(add_command("r2"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r2")
+    assert harness.thread.is_alive()
+
+
+def test_prompt_rank_takes_an_abort_that_follows_its_add_through_the_intake_queue(run_rank) -> None:
+    """A request cancelled while its add still sits in the intake queue (the shape of the 12-08 02:45Z crash, where the
+    engine's abort then raised). With the prompt feeder (F2, catch5) a request aborted while held never reaches the
+    engine; if its add was already fed, the engine aborts it. Either way it ends once, and an abort of a request the
+    rank never saw is dropped. A failing engine abort of a fed request does not end the rank."""
+    harness = run_rank(role=EngineRank.ROLE_PROMPT)
+    harness.inbox.put(AbortCommand(request_id="ghost"))
+    harness.inbox.put(add_command("r1"))
+    harness.inbox.put(AbortCommand(request_id="r1"))
+    harness.inbox.put(add_command("r0"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r0")
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline:
+        time.sleep(0.01)
+    is_fed = any(isinstance(e, PrefillEvent) and e.request_id == "r1" for e in harness.list_events)
+    assert harness.engine.list_aborted == (["r1"] if is_fed else [])
+    assert "ghost" not in harness.engine.list_aborted
+
+    def failing_abort(request_id):
+        raise RuntimeError("block is not allocated")
+
+    harness.inbox.put(add_command("r2"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r2")  # r2 is in the engine
+    harness.engine.abort_request = failing_abort
+    harness.inbox.put(AbortCommand(request_id="r2"))
+    harness.inbox.put(add_command("r3"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r3")
+    assert harness.thread.is_alive()
+
+
+def test_rank_ends_one_request_whose_output_it_cannot_report_and_keeps_running(run_rank) -> None:
+    harness = run_rank()
+    harness.inbox.put(add_command("r1"))
+    harness.inbox.put(add_command("r2"))
+    harness.events(lambda event: isinstance(event, PrefillEvent) and event.request_id == "r2")
+    broken = FakeRequestOutput.make(request_id="r1", token_id=5, prompt_len=5)  # no "finished": the getter raises
+    good = FakeRequestOutput.make(request_id="r2", finished=True, finish_reason="stop", token_id=6, prompt_len=5, logprob=0.0, top=[])
+    harness.engine.queue_steps.put([broken, good])
+    list_events = harness.events(
+        lambda event: isinstance(event, TokenEvent) and event.request_id == "r1" and event.is_finished
+    )
+    end = next(event for event in list_events if isinstance(event, TokenEvent) and event.request_id == "r1")
+    assert end.finish_reason == EngineRank.FINISH_ENGINE_ABORTED
+    assert "r1" in harness.engine.list_aborted
+    harness.events(lambda event: isinstance(event, TokenEvent) and event.request_id == "r2" and event.is_finished)
+    assert harness.thread.is_alive()

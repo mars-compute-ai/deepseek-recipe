@@ -537,9 +537,8 @@ impl PyToolDefinition {
     /// Construct a tool definition.
     ///
     /// `parameters` is the input JSON Schema. Python `None` maps to JSON `null`.
-    /// `strict` is passed through. Direct construction does not normalize
-    /// `parameters`, unlike conversion, which normalizes the parameters of a
-    /// tool with `strict: true`.
+    /// `strict` is passed through. Direct construction does not validate
+    /// `parameters`, unlike conversion.
     #[new]
     #[pyo3(signature = (name, description=None, parameters=None, strict=None, defer_loading=false))]
     fn new(
@@ -583,7 +582,7 @@ impl PyToolDefinition {
         json_to_python(py, &self.inner.parameters)
     }
 
-    /// The `strict` setting, passed through without normalizing `parameters`.
+    /// The `strict` setting, passed through.
     #[getter]
     fn strict(&self) -> Option<bool> {
         self.inner.strict

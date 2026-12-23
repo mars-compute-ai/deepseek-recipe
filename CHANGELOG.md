@@ -21,6 +21,28 @@ minor version can contain incompatible changes.
   Any other tokenizer (another pre-tokenizer, a normalizer, BPE dropout,
   padding or truncation) is encoded as before.
 
+### Fixed
+
+- **Strict schemas are used as written.** Conversion accepts with
+  `strict: true` the schemas it accepts without, in function tools and in the
+  `json_schema` formats of Chat Completions and Responses, and no longer
+  rewrites them, as on DeepSeek's API. Before, it rejected `anyOf` members
+  without a `type`, fields with `enum` alone, `allOf`, optional properties,
+  `additionalProperties: true`, objects without properties, arrays without
+  `items`, and most string formats. It also dropped `$defs` while it kept the
+  references into it, and dropped `const`, an integer `enum`, `minItems`, and
+  other keywords, so the output constraint was invalid or too loose. A strict
+  schema that is not a valid JSON Schema now gets the error message of a
+  non-strict one.
+- **Schemas are checked as DeepSeek's API checks them.** Conversion validates
+  a schema against the JSON Schema meta-schema only. It now accepts a regular
+  expression that does not compile, a `$ref` that finds no target, and an
+  unknown `$schema`, in function tools and in `json_schema` formats. The output
+  constraint holds such a schema as written, so a backend must be ready for one
+  that its constrained decoding cannot compile. Function tools also accept a
+  schema without `type: "object"` at its top level, such as `{}`, a `$ref`, or
+  an `anyOf`; a top-level `type` that does not allow `object` is still an error.
+
 ## 0.2.0 - 2026-10-20
 
 This release changes the public API of every crate and of the Python package.

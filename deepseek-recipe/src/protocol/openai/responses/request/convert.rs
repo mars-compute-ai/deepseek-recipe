@@ -805,11 +805,11 @@ impl ProtocolRequest for ResponsesRequest {
         let (tools, tool_choice) =
             tool_set.convert_tools(self.tool_choice, thinking_mode, &options)?;
         normalize_message_tools(&mut messages, &tools);
-        let (response_format, constraint_format) = convert_text_format(self.text, &messages)?;
+        let response_format = convert_text_format(self.text, &messages)?;
         let output_constraint = resolve_output_constraint(
             &tools,
             tool_choice,
-            &constraint_format,
+            &response_format,
             !matches!(response_format, ResponseFormat::Text),
         )?;
         let mut inference_options = RawInferenceOptions {
@@ -933,10 +933,9 @@ impl ResponsesRequest {
     }
 }
 
-/// Convert the text format into the format the conversation renders and the
-/// format for the output constraint. Conversion validates a `json_schema`
-/// schema; rendering writes it into the prompt as written, and the constraint
-/// takes the normalized schema of a strict format.
+/// Convert the text format into the format of the conversation and the output
+/// constraint. Conversion validates a `json_schema` schema and keeps it as
+/// written.
 ///
 /// # Errors
 ///
@@ -946,15 +945,12 @@ impl ResponsesRequest {
 fn convert_text_format(
     text: Option<ResponsesTextConfig>,
     messages: &[InputMessage],
-) -> Result<(ResponseFormat, ResponseFormat), ConversionError> {
+) -> Result<ResponseFormat, ConversionError> {
     match text.map(|text| text.format).unwrap_or_default() {
-        ResponsesTextFormat::Text => Ok((ResponseFormat::Text, ResponseFormat::Text)),
-        ResponsesTextFormat::JsonSchema { schema, strict, .. } => {
-            let constraint_schema = validate_response_schema(&schema, strict)?;
-            Ok((
-                ResponseFormat::JsonSchema(schema),
-                ResponseFormat::JsonSchema(constraint_schema),
-            ))
+        ResponsesTextFormat::Text => Ok(ResponseFormat::Text),
+        ResponsesTextFormat::JsonSchema { schema, .. } => {
+            validate_response_schema(&schema)?;
+            Ok(ResponseFormat::JsonSchema(schema))
         }
         ResponsesTextFormat::JsonObject => {
             if !contains_json_instruction(messages) {
@@ -963,7 +959,7 @@ fn convert_text_format(
                      'json_object'.",
                 ));
             }
-            Ok((ResponseFormat::JsonObject, ResponseFormat::JsonObject))
+            Ok(ResponseFormat::JsonObject)
         }
     }
 }
@@ -971,6 +967,7 @@ fn convert_text_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::OutputConstraint;
 
     fn request() -> ResponsesRequest {
         serde_json::from_value(serde_json::json!({
@@ -982,6 +979,51 @@ mod tests {
             ],
         }))
         .expect("the request deserializes")
+    }
+
+    #[test]
+    fn strict_schemas_are_used_as_written() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/A"},
+                "b": {"anyOf": [{"$ref": "#/$defs/A"}, {"type": "null"}]},
+            },
+            "required": ["a"],
+            "$defs": {"A": {"type": "string", "enum": ["x", "y"]}},
+        });
+        let convert = |field: &str, value: serde_json::Value| {
+            let mut body = serde_json::json!({"model": "DeepSeek-V4.1-Flash", "input": "hi"});
+            body[field] = value;
+            serde_json::from_value::<ResponsesRequest>(body)
+                .expect("the request deserializes")
+                .convert(ConversionOptions::new())
+                .expect("the request converts")
+        };
+        let text = convert(
+            "text",
+            serde_json::json!({
+                "format": {"type": "json_schema", "name": "r", "strict": true, "schema": schema},
+            }),
+        );
+        let Some(OutputConstraint::Json {
+            schema: Some(constraint),
+        }) = text.inference_options.output_constraint
+        else {
+            panic!("the format sets no JSON Schema constraint");
+        };
+        assert_eq!(constraint, schema);
+        let ResponseFormat::JsonSchema(prompt) = text.conversation.response_format else {
+            panic!("the conversation carries no JSON Schema format");
+        };
+        assert_eq!(prompt, schema);
+        let tools = convert(
+            "tools",
+            serde_json::json!([
+                {"type": "function", "name": "f", "strict": true, "parameters": schema},
+            ]),
+        );
+        assert_eq!(tools.conversation.tools[0].parameters, schema);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 #!/bin/bash
-# DeepSeek-V4.1-Flash-1017 on DeepInfer, one 8-GPU node: same-node 3P+5D (default) or 2P+6D with the Mooncake
+# DeepSeek-V4.1-Flash-1017 on DeepInfer, one 8-GPU node: same-node 3P+5D (default), 2P+6D or 4P+4D with the Mooncake
 # prefix cache. The image's ENTRYPOINT, after tini.
 #
 # PID 1 is tini, which reaps the engine ranks and forwards the stop signal here. This script:
-#   1. maps DEEPINFER_SERVER_LAYOUT (p3d5 or p2d6) to the server's two instance sizes and refuses any
+#   1. maps DEEPINFER_SERVER_LAYOUT (p3d5, p2d6 or p4d4) to the server's two instance sizes and refuses any
 #      other value, and appends the server's GPU memory share from DEEPINFER_SERVER_GPU_MEMORY_UTILIZATION;
 #      refuses to start when the model or the API key is not mounted, a port the service needs is taken
 #      or /dev/shm has under 64 GB free;
@@ -168,8 +168,9 @@ done
 case "${DEEPINFER_SERVER_LAYOUT:-}" in
 p3d5) list_layout=(--prompt-dp-size 3 --dp-size 5) ;;  # prompt EP3DP3 on GPUs 0-2, completion EP5DP5 on GPUs 3-7
 p2d6) list_layout=(--prompt-dp-size 2 --dp-size 6) ;;  # prompt EP2DP2 on GPUs 0-1, completion EP6DP6 on GPUs 2-7
+p4d4) list_layout=(--prompt-dp-size 4 --dp-size 4) ;;  # prompt EP4DP4 on GPUs 0-3, completion EP4DP4 on GPUs 4-7
 *)
-    log "DEEPINFER_SERVER_LAYOUT='${DEEPINFER_SERVER_LAYOUT:-}' is not a layout of this image: use p3d5 (3P+5D, the default) or p2d6 (2P+6D)"
+    log "DEEPINFER_SERVER_LAYOUT='${DEEPINFER_SERVER_LAYOUT:-}' is not a layout of this image: use p3d5 (3P+5D, the default), p2d6 (2P+6D) or p4d4 (4P+4D)"
     exit 2
     ;;
 esac

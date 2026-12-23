@@ -104,9 +104,8 @@ class ToolCall:
 class ToolDefinition:
     """A client tool definition.
 
-    `strict` is passed through. Direct construction does not normalize
-    `parameters`, unlike conversion, which normalizes the parameters of a tool
-    with `strict: true`.
+    `strict` is passed through. Direct construction does not validate
+    `parameters`, unlike conversion.
     """
 
     def __init__(
@@ -127,7 +126,7 @@ class ToolDefinition:
 
     @property
     def strict(self) -> bool | None:
-        """The `strict` setting, passed through without normalizing `parameters`."""
+        """The `strict` setting, passed through."""
     @property
     def defer_loading(self) -> bool: ...
 

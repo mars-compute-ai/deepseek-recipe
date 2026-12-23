@@ -28,11 +28,11 @@ class GenerationRequest:
         system_fingerprint: the serving setup's fingerprint, sent with the answer's first chunk
         output_constraint: the constraint to decode under when the protocol conversion sets none
             (Messages `output_config.format`); `inference_options.output_constraint` otherwise
-        sampling_adjustments: Chat's `presence_penalty` and `frequency_penalty`, only those set to something other
-            than zero, and only for a backend that applies them; `logit_bias` is never among them, as DeepSeek's API
-            ignores it
+        sampling_adjustments: non-zero Chat penalties and optional Flash 1214 sampling controls
         tool_call_grammar: the EBNF the answer after the thinking block must follow when thinking mode forces a tool
-            call (`forced_tools`); it takes the place of any other constraint
+            call (`forced_tools`) or the tools are strict (`output_schema`); it takes the place of any other constraint
+        enforced_schema: what the engine can enforce of a JSON constraint's schema (`output_schema`), decoded under in
+            its place; None when the constraint has no schema
     """
 
     request_id: str
@@ -48,6 +48,7 @@ class GenerationRequest:
     sampling_adjustments: dict | None = None
     ignore_eos: bool = False
     tool_call_grammar: str | None = None
+    enforced_schema: str | None = None
 
     def resolve_output_constraint(self) -> OutputConstraint | None:
         """The constraint the backend decodes under: the conversion's, else the one the service adds."""
@@ -100,6 +101,9 @@ class InferenceBackend:
     def serves_sampling_adjustments(self) -> bool:
         """Whether the backend applies `presence_penalty` and `frequency_penalty`; otherwise the service refuses a
         non-zero penalty with a 400 naming the parameter."""
+        return False
+
+    def serves_extended_sampling(self) -> bool:
         return False
 
     async def flush_cache(self) -> int:

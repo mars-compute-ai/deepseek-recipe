@@ -1,14 +1,16 @@
 """A failed rank ends the requests in flight instead of leaving them waiting (7bcd0fdc saw a non-streamed chat hang
-for over two hours on manifold after a prompt rank died, with /health already reporting the failure)."""
+for over two hours on a B200 node after a prompt rank died, with /health already reporting the failure)."""
 
 import asyncio
 import json
 import multiprocessing
 import os
+import queue
 import signal
 import threading
 import time
 import pytest
+from fastapi.responses import StreamingResponse
 from deepinfer_server import deepinfer_backend
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.deepinfer_backend import BackendError
@@ -93,10 +95,31 @@ def report_failure(backend: DeepInferBackend) -> None:
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["non_stream", "stream"])
-def test_reported_failure_ends_requests_in_flight(backend: DeepInferBackend, stream: bool) -> None:
+def test_reported_failure_ends_requests_in_flight(backend: DeepInferBackend, stream: bool, monkeypatch) -> None:
     client = make_client(backend)
+    first_frames = queue.Queue()
+    if stream:
+        stream_response = StreamingResponse.stream_response
+
+        async def observe_first_frame(response, send):
+            sent = False
+
+            async def observe(message):
+                nonlocal sent
+                await send(message)
+                if not sent and message["type"] == "http.response.body" and message.get("body"):
+                    sent = True
+                    first_frames.put(True)
+
+            await stream_response(response, observe)
+
+        monkeypatch.setattr(StreamingResponse, "stream_response", observe_first_frame)
+
     list_calls = [chat_in_thread(client, stream) for _ in range(3)]
     wait_for_streams(backend, 3)
+    if stream:
+        for _ in list_calls:
+            first_frames.get(timeout=TIMEOUT_SECONDS)
     report_failure(backend)
     for thread, result in list_calls:
         thread.join(ENDED_WITHIN_SECONDS)

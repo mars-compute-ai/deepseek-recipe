@@ -7,7 +7,73 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ## Unreleased
 
+### Added
+
+- **Prompt ranks share the prefill by tokens, and a session returns to its rank.** With
+  `--prefill-balance tokens` (or `DEEPINFER_SERVER_PREFILL_BALANCE=tokens`) a request goes to the prompt rank with the
+  fewest prompt tokens left to compute instead of the fewest requests, its cache hit estimated from the prompts and
+  kept answers the service already sent and corrected once the rank reports it. A request continuing a prompt goes
+  back to the rank that prefilled it, which may still hold its start, unless that rank has more than
+  `--prefill-affinity-slack-tokens` (default 32768, `DEEPINFER_SERVER_PREFILL_AFFINITY_SLACK_TOKENS`; -1 turns it off)
+  beyond the least loaded rank. The prompt ranks step together, so a burst that lands on one of them held the others
+  idle: on the AgentX deployment one prompt rank or more idled in 90% of the logged prefill steps. The default stays
+  `requests`.
+- The access log adds `prefill_estimate` (the tokens the rank was chosen for), `prefill_affinity_rank` and
+  `local_hit_tokens` (the part of `cached_tokens` the prompt rank copied from blocks it kept, 0 for an engine that
+  keeps none).
+- The image's entrypoint takes `DEEPINFER_SERVER_LAYOUT=p4d4` (4 prompt + 4 decode ranks).
+- **A failed cancel no longer takes the rank down.** An error the engine raises while a request is being cancelled
+  is logged, and the rank keeps serving its other requests.
+- **An engine error while a request is being added fails that request alone.** Any exception the engine raises in
+  adding one request (other than a refusal) now ends that request with a server error, and the rank goes on with the
+  next. Before, it ended the whole rank and every request on it with it.
+- **Long prompts no longer queue before the prompt ranks after a burst.** Each rank now reads its command queue on a
+  thread of its own, so the step loop takes in every command that has arrived. Before, the loop polled the queue
+  between steps, and with prompts of about 100k tokens (half a megabyte per command) it took in about one per step:
+  after a burst, time to first token grew to tens of seconds while the requests waited before the engine. A prompt
+  rank's step now takes adds up to about 1M prompt tokens (each add loads its cached prefix before the step runs).
+  The intake thread is off unless `DEEPINFER_RANK_INTAKE=1`.
+- **A burst no longer stalls the prompt ranks (prompt feeder).** With intake on, a prompt rank keeps the burst in
+  order in its own queue and lets at most `DEEPINFER_PROMPT_WAITING_CAP` (default 64; 0 turns it off) requests wait
+  in the engine, counting those the engine holds while their cached prefix loads. With the whole burst inside the
+  engine at once, prefix loads took every state slot and prefill stopped.
+- **A prompt rank's prefill budget can differ from decode's.** `DEEPINFER_SERVER_PROMPT_MAX_NUM_BATCHED_TOKENS` sets
+  the tokens a prompt rank computes per step (`..._COMPLETION_...` for decode ranks); unset, both use
+  `--max-num-batched-tokens`.
+- The AgentX deployment on 8x B300 (3 prompt + 5 decode ranks) runs with `DEEPINFER_RANK_INTAKE=1`,
+  `DEEPINFER_PROMPT_WAITING_CAP=64`, `DEEPINFER_SERVER_PROMPT_MAX_NUM_BATCHED_TOKENS=32768` and DeepInfer's
+  `DEEPINFER_PREFIX_ASYNC_LOAD=1` (whose hold loading is on by default).
+- **Where the service's time went, per request.** Every protocol answer carries `x-engine-timing` in Server-Timing
+  syntax (milliseconds): `body` waiting for the request body, `prepare` converting, rendering and encoding it, and
+  `first` from then to the first frame (for a stream, the engine has taken the request; for a JSON answer, its first
+  byte). A refusal carries the stages it reached. The access log adds `body_seconds`; `prepare_seconds` keeps its
+  meaning (from the request's start, body wait included).
+- **A request body may be sent gzip-compressed** (`Content-Encoding: gzip`) on all three protocols and Messages
+  `count_tokens`, and is served as the same body sent plain. It is decoded off the event loop, at most 32 MiB decoded.
+  Another encoding is a 415, a body that is not one whole gzip member a 400, and one that decodes past 32 MiB a 413,
+  each in the protocol's error envelope with type `invalid_request_error`. The access log's `request_bytes` is the
+  decoded size, and a compressed request adds `wire_bytes`, its size as sent.
+- **A request can be held for its admission.** A gateway whose admission runs far from the engine can send the body
+  ahead, with `x-hold-id` (16 to 64 of `A-Z a-z 0-9 _ -`): the service reads and prepares it, then starts nothing on
+  the engine until `POST /v1/holds/{id}` with `{"decision": "go"}` (the generation starts) or `{"decision": "cancel"}`
+  (a 409, `code: "hold_cancelled"`). That route takes its own key, `--hold-decision-key-file`, which only the admitting
+  gateway holds; the engine's API key cannot decide. A decision may come before its request: it answers
+  `{"status": "recorded"}` and is kept for `--hold-seconds` (15 by default), else `{"status": "applied"}`. Sending the
+  same decision again is a 200, the other one a 409. A held request with no decision in `--hold-seconds` is a 504
+  `timeout_error`; one whose client leaves is dropped. At most 1,024 holds wait or are kept at once; past that, a new
+  one is a 503 `overloaded_error`. Without the key file, `x-hold-id` is a 400 and the route a 404, and `/info` says
+  `holds_requests: false`. A held request's `x-engine-timing` adds `hold` between `prepare` and `first`, and the
+  access log adds `hold_id`, `hold_seconds` and `hold_outcome`.
+
 ### Changed
+
+- **A prompt that shares a long start with an earlier one reuses that start**, as DeepSeek's API does. The image
+  sets `DEEPINFER_MOONCAKE_SWA_REPLAY=1`, the hit rule of DeepSeek's deployment Q&A: when the sliding-window state at
+  the longest stored length was not kept, the hit is one 128-token block shorter and that block's window is replayed.
+  States are kept only near each prompt's end, so before this a prompt whose last tenth differed from an earlier
+  prompt's reused nothing (`cached_tokens` 0 where DeepSeek's API reported 89.6%). `cached_tokens` now counts the
+  reused start. The replayed block is approximate, as the Q&A says: its first 127 tokens attend a window cut at the
+  block's start. `GET /info` reports `swa_replay`.
 
 - **Messages `disable_parallel_tool_use` is ignored for `any` and `tool`**, as DeepSeek's Anthropic API guide says
   ("disable_parallel_tool_use is ignored" for `auto`, `any` and `tool`) and as the recipe already did for `auto` and
@@ -68,6 +134,33 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   longer reads the checkpoint's `vocab_size`, which only bounded `logit_bias` token ids. (#31)
 
 ### Fixed
+
+- **A strict schema is used as written**, as on DeepSeek's API, in Chat and Responses, for `json_schema` formats and
+  for function tools. A schema with a field that is a `$ref` into `$defs`, which Pydantic and the OpenAI SDK write for
+  a nested model, was answered 200 with an empty text: the service dropped `$defs`, so the engine got a schema it could
+  not compile. Schemas with `anyOf` members without a `type`, fields with `enum` alone, `allOf`, optional properties,
+  `additionalProperties: true` or a `date-time` format were a 400. `const`, an integer `enum` and `minItems` were not
+  enforced. `strict: true` now takes what `strict: false` takes, with the same constraint and the same prompt. A field
+  outside `required` is optional; a strict schema without `required` used to make every field required.
+
+- **A schema the engine cannot compile no longer gives an empty answer.** A `json_schema` format, or a Messages
+  `output_config.format`, with a `pattern` the engine's grammar library does not support (`\b`, `\p{L}`, a
+  backreference) was answered 200 with no text, strict or not; so were an empty `enum`, a field whose schema is `false`,
+  and a draft-07 `items` list. The service now tries the schema first: it leaves out the patterns that do not compile,
+  and when that is not enough the answer is any JSON. DeepSeek's API answers these too, except the `items` list, which
+  it refuses.
+
+- **Tools with `strict: true` are held to their schemas** when the model decides to call one, and when a call is
+  forced, in Chat and Responses. The answer may still be text; inside a tool call the engine only lets the model write
+  a declared tool and parameters that meet its schema, in the schema's order. Before, a strict tool's arguments could
+  break an `enum`, leave out a required field or add one. DeepSeek's API enforces this on its `/beta` address. The
+  first request with a tool list compiles its grammar (about 0.2 s for 30 tools with 8 fields each); a tool list of more
+  than 256 KB is not enforced. A parameter name the schema allows but does not declare may hold ASCII letters, digits
+  and `_` only.
+
+- **More schemas are accepted**, as on DeepSeek's API, strict or not: a `pattern` that is no valid regular expression, a
+  `$ref` that finds no target, an unknown `$schema`, and tool parameters without `type: "object"` at the top (`{}`, a
+  `$ref`, an `anyOf`). They were a 400. Tool parameters of another type, such as `string`, still are.
 
 - **A stop sequence ends a stream as a stop.** When a stop sequence matched before the last token of an engine step,
   the step's later tokens were still pushed to the stream processor, which had finished: a Chat stream with `stop`

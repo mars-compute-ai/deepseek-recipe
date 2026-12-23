@@ -6,7 +6,7 @@ use deepseek_recipe_core::messages::InputMessage;
 use deepseek_recipe_core::tools::{ToolChoice, ToolDefinition};
 
 use crate::protocol::validation::{
-    duplicate_tool_names, normalize_tool_parameters, unknown_named_tool,
+    duplicate_tool_names, unknown_named_tool, validate_tool_parameters,
 };
 use crate::request::ConversionError;
 
@@ -50,9 +50,9 @@ pub(super) enum ClientToolChoice {
 
 /// Validate the parameter schemas of client tools and resolve the tool choice.
 ///
-/// Each schema is normalized through [`normalize_tool_parameters`], and a
-/// missing schema becomes an empty object. A named choice keeps only the
-/// named tool definition. A named or `required` choice becomes
+/// Each schema is validated through [`validate_tool_parameters`] and kept as
+/// written; a missing schema becomes an empty object. A named choice keeps only
+/// the named tool definition. A named or `required` choice becomes
 /// [`ToolChoice::Required`]; `auto` becomes [`ToolChoice::Auto`].
 ///
 /// # Errors
@@ -71,11 +71,13 @@ pub(super) fn convert_client_tools(
         if !names.insert(tool.name.clone()) {
             return Err(duplicate_tool_names());
         }
-        let parameters = normalize_tool_parameters(&tool.name, tool.parameters, tool.strict)?;
+        if let Some(parameters) = &tool.parameters {
+            validate_tool_parameters(&tool.name, parameters)?;
+        }
         definitions.push(ToolDefinition {
             name: tool.name,
             description: tool.description,
-            parameters: parameters.unwrap_or_else(|| serde_json::json!({})),
+            parameters: tool.parameters.unwrap_or_else(|| serde_json::json!({})),
             strict: tool.strict,
             defer_loading: tool.defer_loading,
         });

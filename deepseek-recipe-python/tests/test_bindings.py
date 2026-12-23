@@ -359,7 +359,12 @@ def test_protocol_requests_expose_model_until_converted():
 
 
 def test_output_constraints_reach_inference_options():
-    schema = {"type": "object", "properties": {"a": {"type": "string"}}}
+    schema = {
+        "type": "object",
+        "properties": {"a": {"$ref": "#/$defs/A"}, "b": {"anyOf": [{"$ref": "#/$defs/A"}, {"type": "null"}]}},
+        "required": ["a"],
+        "$defs": {"A": {"type": "string", "enum": ["x", "y"]}},
+    }
     strict_tools = ChatCompletionRequest({
         **REQUEST,
         "thinking": {"type": "disabled"},
@@ -367,9 +372,14 @@ def test_output_constraints_reach_inference_options():
     }).convert(ConversionOptions())
     constraint = strict_tools.inference_options.output_constraint
     assert constraint.kind == "tool_call"
-    assert json.loads(constraint.schema)[0]["function"]["parameters"] == {
-        **schema, "additionalProperties": False, "required": ["a"],
-    }
+    assert json.loads(constraint.schema)[0]["function"]["parameters"] == schema
+    strict_format = ChatCompletionRequest({
+        **REQUEST,
+        "response_format": {"type": "json_schema", "json_schema": {"name": "r", "strict": True, "schema": schema}},
+    }).convert(ConversionOptions())
+    constraint = strict_format.inference_options.output_constraint
+    assert constraint.kind == "json"
+    assert json.loads(constraint.schema) == schema
     unconstrained = ResponsesRequest(RESPONSES_REQUEST).convert(ConversionOptions())
     assert unconstrained.inference_options.output_constraint is None
 

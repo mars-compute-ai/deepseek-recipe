@@ -56,6 +56,14 @@ def post(backend, protocol: str, map_body: dict):
     return make_client(backend).post(MAP_PATHS[protocol], json={"model": MODEL, **map_body})
 
 
+def sampling_arguments(request: GenerationRequest) -> dict:
+    """What the DeepInfer backend hands the engine for `request`."""
+    stand_in = types.SimpleNamespace(**{name: getattr(DeepInferBackend, name) for name in
+                                        ("TEMPERATURE_DEFAULT", "TOP_P_DEFAULT", "MAP_SCHEMA_TYPES", "SCHEMA_ANY_JSON")},
+                                     _list_thinking_end_ids=[2])
+    return DeepInferBackend._sampling_arguments(stand_in, request)
+
+
 def messages_body(**map_extra) -> dict:
     return {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}], **map_extra}
 
@@ -118,6 +126,51 @@ def test_messages_temperature_text_in_a_message_parses_nothing_wrong(spy: SpyBac
     """The cheap marker check may fire on message text; only the top-level field counts."""
     body = {"max_tokens": 64, "messages": [{"role": "user", "content": 'set "temperature": 5 please'}]}
     assert post(spy, "messages", body).status_code == 200
+
+
+# ---- strict schemas: DeepSeek's API takes them as it takes the others
+
+
+SCHEMA_DEFS = {
+    "type": "object",
+    "properties": {"pet": {"$ref": "#/$defs/Pet"}, "owner": {"anyOf": [{"$ref": "#/$defs/Pet"}, {"type": "null"}]}},
+    "required": ["pet"],
+    "$defs": {"Pet": {"type": "object", "properties": {"name": {"type": "string", "const": "Rex"}}}},
+}
+
+
+@pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
+def test_strict_schema_reaches_the_engine_as_written(spy: SpyBackend, protocol: str) -> None:
+    """A strict schema keeps its `$defs` and `const`: without the definitions the engine could not compile it and ended
+    the answer empty, with status 200. Strict or not, the constraint and the prompt are the same."""
+    list_prompts = []
+    for strict in (True, False):
+        if protocol == "chat_completions":
+            json_schema = {"name": "pet", "strict": strict, "schema": SCHEMA_DEFS}
+            body = {"messages": [{"role": "user", "content": "hi"}],
+                    "response_format": {"type": "json_schema", "json_schema": json_schema}}
+        else:
+            text_format = {"type": "json_schema", "name": "pet", "strict": strict, "schema": SCHEMA_DEFS}
+            body = {"input": "hi", "text": {"format": text_format}}
+        response = post(spy, protocol, body)
+        assert response.status_code == 200, response.text
+        request = spy.list_requests[-1]
+        so_args = sampling_arguments(request)["so_args"]
+        assert so_args["schema_type"] == "json"
+        assert json.loads(so_args["schema"]) == SCHEMA_DEFS
+        list_prompts.append(request.list_token_ids)
+    assert list_prompts[0] == list_prompts[1]
+
+
+def test_strict_tool_schema_is_rendered_as_written(spy: SpyBackend) -> None:
+    list_prompts = []
+    for strict in (True, False):
+        function = {"name": "f", "description": "d", "strict": strict, "parameters": SCHEMA_DEFS}
+        body = {"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "function": function}]}
+        response = post(spy, "chat_completions", body)
+        assert response.status_code == 200, response.text
+        list_prompts.append(spy.list_requests[-1].list_token_ids)
+    assert list_prompts[0] == list_prompts[1]
 
 
 # ---- Messages: output_config.format
@@ -203,10 +256,7 @@ def test_messages_format_reaches_deepinfer_sampling() -> None:
     spy = SpyBackend()
     body = messages_body(output_config={"format": {"type": "json_schema", "schema": SCHEMA}})
     assert post(spy, "messages", body).status_code == 200
-    stand_in = types.SimpleNamespace(**{name: getattr(DeepInferBackend, name) for name in
-                                        ("TEMPERATURE_DEFAULT", "TOP_P_DEFAULT", "MAP_SCHEMA_TYPES", "SCHEMA_ANY_JSON")},
-                                     _list_thinking_end_ids=[2])
-    map_sampling = DeepInferBackend._sampling_arguments(stand_in, spy.list_requests[-1])
+    map_sampling = sampling_arguments(spy.list_requests[-1])
     assert map_sampling["so_args"]["schema_type"] == "json"
     assert json.loads(map_sampling["so_args"]["schema"])["required"] == ["name", "age"]
     assert map_sampling["so_args"]["trigger_token_ids"] == [2]

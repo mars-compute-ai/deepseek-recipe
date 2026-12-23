@@ -10,6 +10,8 @@ from deepinfer_server.backend import MockBackend
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.deepinfer_backend import WarmupConfig
 from deepinfer_server.engine_rank import RankConfig
+from deepinfer_server.output_schema import OutputSchema
+from deepinfer_server.prefill_balance import PrefillBalancer
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
 
@@ -58,6 +60,20 @@ def main() -> None:
     parser.add_argument("--served-model-name", default="deepseek-v4.1-flash-1017-di")
     parser.add_argument("--model-alias", action="append", default=["deepseek-flash", "DeepSeek-V4.1-Flash", "deepseek-v4.1-flash-1017"])
     parser.add_argument("--api-key-file", type=Path, help="a file holding the bearer key; omitted, any request is accepted")
+    parser.add_argument(
+        "--hold-decision-key-file",
+        type=Path,
+        help=(
+            "a file holding the key that decides held requests (POST /v1/holds/{id}), kept by the admitting gateway "
+            "alone; omitted, a request sent with x-hold-id is refused"
+        ),
+    )
+    parser.add_argument(
+        "--hold-seconds",
+        type=float,
+        default=15.0,
+        help="how long a held request waits for its decision, and a decision for its request",
+    )
     parser.add_argument("--tokenizer", type=Path, default=TOKENIZER_DEFAULT)
     parser.add_argument(
         "--context-limit",
@@ -102,6 +118,32 @@ def main() -> None:
         action=argparse.BooleanOptionalAction,
         default=os.environ.get("DEEPINFER_SERVER_SERVE_IMAGES") == "1",
         help="send image inputs to the prompt ranks' vision encoder (default: DEEPINFER_SERVER_SERVE_IMAGES=1); off, image requests get a 400",
+    )
+    parser.add_argument(
+        "--prefill-balance",
+        choices=list(DeepInferBackend.LIST_PREFILL_BALANCES),
+        default=os.environ.get("DEEPINFER_SERVER_PREFILL_BALANCE", "requests"),
+        help=(
+            "with --pd, the prompt rank a request goes to: the fewest prefills in flight (requests, the default), or "
+            "the fewest prompt tokens left to compute, its cache hit estimated from the prompts already sent "
+            "(tokens); default from DEEPINFER_SERVER_PREFILL_BALANCE"
+        ),
+    )
+    parser.add_argument(
+        "--prefill-affinity-slack-tokens",
+        type=int,
+        default=int(
+            os.environ.get(
+                "DEEPINFER_SERVER_PREFILL_AFFINITY_SLACK_TOKENS",
+                PrefillBalancer.AFFINITY_SLACK_TOKENS_DEFAULT,
+            )
+        ),
+        help=(
+            "with --prefill-balance tokens, a request continuing a prompt goes back to the prompt rank that prefilled "
+            "it unless that rank has more than this many prompt tokens to compute beyond the least loaded rank; "
+            f"-1 turns the affinity off (default {PrefillBalancer.AFFINITY_SLACK_TOKENS_DEFAULT}, or "
+            "DEEPINFER_SERVER_PREFILL_AFFINITY_SLACK_TOKENS)"
+        ),
     )
     parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
@@ -151,6 +193,11 @@ def main() -> None:
     )
     tokenizer = Tokenizer.from_file(str(args.tokenizer))
     api_key = args.api_key_file.read_text().strip() if args.api_key_file else None
+    hold_decision_key = args.hold_decision_key_file.read_text().strip() if args.hold_decision_key_file else None
+    if hold_decision_key is not None and (not hold_decision_key or hold_decision_key == api_key):
+        parser.error("--hold-decision-key-file must hold a key of its own, not empty and not the API key")
+    if not 0 < args.hold_seconds <= 300:
+        parser.error("--hold-seconds must be more than 0 and at most 300")
     config = ServiceConfig(
         served_model_name=args.served_model_name,
         list_model_aliases=args.model_alias,
@@ -159,6 +206,8 @@ def main() -> None:
         heartbeat_seconds=args.heartbeat_seconds,
         deployment=args.deployment,
         reasoning_content_behavior=args.reasoning_content_behavior,
+        hold_decision_key=hold_decision_key,
+        hold_seconds=args.hold_seconds,
         map_info={
             "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
             "deepinfer_commit": ServiceInfo.git_commit(args.deepinfer_root),
@@ -166,11 +215,13 @@ def main() -> None:
             "context_limit": args.context_limit,
             "model_context_window": MODEL_CONTEXT_WINDOW,
             "reasoning_content_behavior": args.reasoning_content_behavior,
+            "holds_requests": hold_decision_key is not None,
             "serves_images": args.serve_images if args.backend == "deepinfer" else True,
             "max_running_requests": args.max_num_seqs * args.dp_size if args.backend == "deepinfer" else None,
             "layout": (f"{args.prompt_dp_size or args.dp_size}P+{args.dp_size}D" if args.pd else f"EP{args.dp_size}DP{args.dp_size}") if args.backend == "deepinfer" else None,
             "prefix_cache": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1",
             "decode_writeback": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1" and os.environ.get("DEEPINFER_MOONCAKE_DECODE_WRITEBACK") == "1",
+            "swa_replay": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1" and os.environ.get("DEEPINFER_MOONCAKE_SWA_REPLAY") == "1",
         },
     )
     if args.backend == "deepinfer":
@@ -190,6 +241,8 @@ def main() -> None:
             is_pd=args.pd,
             prompt_dp_size=args.prompt_dp_size,
             is_serving_images=args.serve_images,
+            prefill_balance=args.prefill_balance,
+            prefill_affinity_slack_tokens=None if args.prefill_affinity_slack_tokens < 0 else args.prefill_affinity_slack_tokens,
             warmup=None
             if args.skip_warmup
             else WarmupConfig(
@@ -203,6 +256,7 @@ def main() -> None:
             tokenizer=tokenizer,
             token_interval_seconds=args.mock_token_interval,
         )
+    OutputSchema.preload()
     service = Service(
         config=config,
         backend=backend,
