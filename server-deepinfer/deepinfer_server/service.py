@@ -12,6 +12,8 @@ from collections.abc import AsyncIterator
 from collections.abc import Awaitable
 from collections.abc import Callable
 from dataclasses import dataclass
+from dataclasses import replace
+from typing import TYPE_CHECKING
 from anyio import CancelScope
 from deepseek_recipe import CalcResizeError
 from deepseek_recipe import ChatCompletionRequest
@@ -51,6 +53,9 @@ from deepinfer_server.latest_reminder import LatestReminders
 from deepinfer_server.output_schema import OutputSchema
 from deepinfer_server.output_schema import StrictTools
 from deepinfer_server.thinking_usage import ThinkingTokens
+
+if TYPE_CHECKING:
+    from deepinfer_server.preparation import PreparationPool
 
 
 @dataclass(frozen=True)
@@ -184,14 +189,17 @@ class PreparedRequest:
     Attributes:
         protocol: the protocol it came in on
         model: the model id the client named
-        conversation_request: the recipe's converted request
+        conversation_request: the recipe's converted request; from a preparation process, only what the answer's
+            format depends on (`Service.settings_body`)
         generation: what the backend receives
+        wait_seconds: how long it waited for a free preparation process; None when the service prepared it itself
     """
 
     protocol: Protocol
     model: str
     conversation_request: object
     generation: GenerationRequest
+    wait_seconds: float | None = None
 
 
 _CLIENT_GONE = object()
@@ -555,6 +563,20 @@ class Service:
         # clients supply image URLs, so the fetcher connects only to public addresses
         self._image_fetcher = ReqwestImageFetcher().with_destination_filter(DestinationFilter.allows)
         self._logger = logging.getLogger(self.LOGGER_NAME)
+        self._preparation: PreparationPool | None = None
+
+    def preparation_config(self) -> ServiceConfig:
+        """This service's configuration for its preparation processes: the same prompts and fingerprint, no keys."""
+        return replace(self._config, api_key=None, hold_decision_key=None, system_fingerprint=self._system_fingerprint)
+
+    def prepare_in(self, preparation: "PreparationPool") -> None:
+        """Have requests prepared by the pool's processes from now on, and here only those no process can take."""
+        self._preparation = preparation
+
+    @classmethod
+    def protocol_named(cls, name: str) -> Protocol:
+        """The protocol of this name."""
+        return next(protocol for protocol in cls.LIST_PROTOCOLS if protocol.name == name)
 
     def build_app(self) -> FastAPI:
         """Build the HTTP application.
@@ -647,6 +669,7 @@ class Service:
                 "backend": self._backend.describe(),
                 **self._config.map_info,
                 "warmup": self._backend.warmup_report(),
+                "prepare_processes": self._preparation.report() if self._preparation is not None else None,
             },
         )
 
@@ -728,6 +751,8 @@ class Service:
             return self._with_timing(response, start_time, body_time, time.monotonic())
         prepared_time = time.monotonic()
         map_log["prepare_seconds"] = round(prepared_time - start_time, 4)
+        if prepared.wait_seconds is not None:
+            map_log["prepare_wait_seconds"] = round(prepared.wait_seconds, 4)
         map_log["prompt_tokens"] = prepared.generation.prompt_tokens
         map_log["stream"] = prepared.conversation_request.stream
         held_time = None
@@ -789,10 +814,84 @@ class Service:
         body: bytes,
         request_id: str,
     ) -> PreparedRequest:
+        """Prepare a request: in a preparation process when the service has them and one can take it, else here."""
+        if self._preparation is not None:
+            preparation = self._preparation.prepare(protocol.name, body, request_id, self._backend)
+            if preparation is not None:
+                return PreparedRequest(
+                    protocol=protocol,
+                    model=preparation.model,
+                    conversation_request=protocol.request_type(preparation.settings_body).convert(
+                        self._conversion_options(protocol)
+                    ),
+                    generation=preparation.generation,
+                    wait_seconds=preparation.wait_seconds,
+                )
+        prepared, _ = self.prepare_here(protocol, body, request_id)
+        return prepared
+
+    def _conversion_options(self, protocol: Protocol) -> ConversionOptions:
+        """The recipe's conversion options of one protocol."""
+        return self._options if protocol.name == "chat_completions" else self._options_filled
+
+    def settings_body(self, protocol: Protocol, body: bytes, converted: object) -> bytes:
+        """A body that converts to the same answer settings as `body`, which converted to `converted`.
+
+        The answer's format depends on the converted request, but not on its messages: `body` with one short message
+        for all of them does, which costs next to nothing to convert again. `body` itself is returned where that does
+        not hold: the last message of a prefix continuation decides where the answer starts, and the tools a Responses
+        `tool_search_output` found name their calls.
+        """
+        try:
+            map_body = json.loads(body)
+            if protocol.name == "responses":
+                list_items = map_body.get("input")
+                if isinstance(list_items, list) and any(
+                    isinstance(item, dict) and item.get("type") == "tool_search_output" for item in list_items
+                ):
+                    # what they add is not among the settings Python can compare
+                    return body
+                map_body["input"] = self.SETTINGS_MESSAGE
+            else:
+                map_body["messages"] = [{"role": "user", "content": self.SETTINGS_MESSAGE}]
+                if protocol.is_anthropic:
+                    map_body.pop("system", None)
+            small_body = json.dumps(map_body).encode()
+            small = protocol.request_type(small_body).convert(self._conversion_options(protocol))
+        except (ConversionError, ValueError, RecursionError):
+            return body
+        return small_body if self._answer_settings(small) == self._answer_settings(converted) else body
+
+    # a JSON response format requires the word in the prompt
+    SETTINGS_MESSAGE = "json"
+
+    @staticmethod
+    def _answer_settings(converted: object) -> tuple:
+        """What of a converted request decides how its answer is parsed and formatted, as far as Python sees it."""
+        parsing = converted.parsing_options
+        return (
+            converted.stream,
+            converted.conversation.thinking_mode,
+            parsing.parse_tool_calls,
+            parsing.starts_in_tool_calls,
+            parsing.parse_json_output,
+            parsing.thinking_initial_stage,
+            parsing.stop_sequences,
+        )
+
+    def prepare_here(
+        self,
+        protocol: Protocol,
+        body: bytes,
+        request_id: str,
+    ) -> tuple[PreparedRequest, bytes]:
         """Convert, render and encode a request, and resolve its images.
 
         What the backend cannot serve is refused here with a 400, before any image is fetched
         and before the response starts, rather than dropped or failed mid-stream.
+
+        Returns:
+            the prepared request, and the body that was converted, as this service rewrote it
         """
         body_sent = body
         # a key given twice: json.loads keeps the last, so the recipe never sees it; serde refuses it
@@ -842,7 +941,8 @@ class Service:
                 )
         model = protocol_request.model
         map_body = self._fields_checked_here(protocol, body)
-        options_conversion = self._options if protocol.name == "chat_completions" else self._options_filled
+        options_conversion = self._conversion_options(protocol)
+        converted_body = body
         tool_call_grammar = None
         forced = None
         try:
@@ -856,7 +956,8 @@ class Service:
             )
             if forced is None:
                 raise
-            converted = protocol.request_type(forced.body).convert(options_conversion)
+            converted_body = forced.body
+            converted = protocol.request_type(converted_body).convert(options_conversion)
             tool_call_grammar = forced.grammar()
         if protocol.name == "messages" and tool_call_grammar is None and not converted.conversation.thinking_mode:
             # Messages `any` outside thinking mode forces a call, as DeepSeek's documents say; the recipe reads it as
@@ -921,7 +1022,7 @@ class Service:
         thinking_stage = converted.parsing_options.thinking_initial_stage
         conversation = converted.conversation
         has_tool_prompt = bool(conversation.tools) and conversation.tool_choice != "none"
-        return PreparedRequest(
+        prepared = PreparedRequest(
             protocol=protocol,
             model=model,
             conversation_request=converted,
@@ -942,6 +1043,7 @@ class Service:
                 enforced_schema=enforced_schema,
             ),
         )
+        return prepared, converted_body
 
     async def _protocol_body(self, prepared: PreparedRequest) -> AsyncIterator[str]:
         """Turn the backend's chunks into the protocol's SSE frames or JSON body."""
@@ -1222,7 +1324,7 @@ class Service:
 
         - Chat `presence_penalty`, `frequency_penalty`: the recipe range-checks them and drops them. A backend that
           applies them gets them (`_sampling_adjustments`); otherwise a non-zero penalty is refused rather than
-          ignored, as log probabilities are. Only Flash 1214 validates and forwards `logit_bias`.
+          ignored, as log probabilities are. Only EXTENDED_CONTROLS_MODELS validate and forward `logit_bias`.
         - Messages `temperature`: above 1 is out of the Anthropic range; the recipe checks the OpenAI [0, 2].
         - Messages `output_config.format`: the recipe ignores it; `_messages_output_constraint` decodes under it. The
           schema deliberately stays out of the prompt: DeepSeek's API does not count it as input (32 tokens, not 166).
@@ -1230,7 +1332,7 @@ class Service:
         """
         if protocol.name == "chat_completions":
             list_markers = [b'"presence_penalty"', b'"frequency_penalty"', b'"ignore_eos"']
-            if self._config.served_model_name == "deepseek-v4.1-flash-1214":
+            if self._config.served_model_name in self.EXTENDED_CONTROLS_MODELS:
                 list_markers.extend(f'"{name}"'.encode() for name in self.EXTENDED_CONTROLS)
         elif protocol.name == "messages":
             list_markers = [b'"temperature"', b'"output_config"']
@@ -1260,6 +1362,8 @@ class Service:
                 raise ServiceError(self.MESSAGES_TEMPERATURE_MESSAGE, self.STATUS_BAD_REQUEST, "invalid_request_error")
         return map_body
 
+    # the served names whose Chat requests may set EXTENDED_CONTROLS
+    EXTENDED_CONTROLS_MODELS = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-flash")
     EXTENDED_CONTROLS = ("top_k", "min_p", "logit_bias", "repetition_penalty", "reasoning_budget_tokens", "custom_params")
 
     def _extended_sampling(self, map_body: dict) -> dict:
@@ -1306,7 +1410,7 @@ class Service:
         if protocol.name != "chat_completions" or not map_body:
             return None
         map_adjustments = {}
-        if self._config.served_model_name == "deepseek-v4.1-flash-1214":
+        if self._config.served_model_name in self.EXTENDED_CONTROLS_MODELS:
             map_adjustments = self._extended_sampling(map_body)
         if not self._backend.serves_sampling_adjustments():
             return None

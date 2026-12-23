@@ -39,12 +39,13 @@ def chat(backend, **map_extra):
     return make_client(backend).post(MAP_PATHS["chat_completions"], json=body)
 
 
-def test_flash_controls(monkeypatch, tmp_path):
+@pytest.mark.parametrize("model", ["deepseek-v4.1-flash-1214", "deepseek-v4.1-flash"])
+def test_flash_controls(monkeypatch, tmp_path, model):
     spy = SpyBackend(is_serving=True)
     controls = {"top_k": 2, "min_p": 0.4, "repetition_penalty": 1.2, "logit_bias": {"35": -5}}
     assert chat(spy, **controls, custom_params={"thinking_budget": 3}).status_code == 200
     assert spy.list_requests[-1].sampling_adjustments is None
-    monkeypatch.setattr(test_guards, "MODEL", "deepseek-v4.1-flash-1214")
+    monkeypatch.setattr(test_guards, "MODEL", model)
     assert chat(spy, **controls, custom_params={"thinking_budget": 3}).status_code == 200
     request = spy.list_requests[-1]
     assert request.sampling_adjustments == {**controls, "reasoning_budget": 4}

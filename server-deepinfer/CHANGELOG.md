@@ -9,6 +9,17 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Added
 
+- **Requests can be prepared in processes of their own.** With `--prepare-processes N` (or
+  `DEEPINFER_SERVER_PREPARE_PROCESSES=N`) reading a request, rendering and encoding its prompt and resolving its images
+  run in N processes instead of the serving one, whose interpreter lock then stays with the answers being sent. On the
+  8xB300 deployment that lock was taken 90% of the time with about 70 requests in flight, and 238 of the 337 ms of a
+  preparation were spent waiting. Answers, refusals and the prompt's tokens are the same. The default stays 0, the
+  serving process. `--prepare-threads` (`DEEPINFER_SERVER_PREPARE_THREADS`, default 16) bounds the tokenizer's threads
+  in each process, whose own default is one per CPU. A process that ends is replaced; the request it had is tried once
+  more on another and then refused with a 500, as is the same body for the next 10 minutes, and the other requests go
+  on. A request that finds no process free within a second is prepared by the serving process, as before. The access
+  log adds `prepare_wait_seconds`, the time a request waited for a free process, and GET /info adds
+  `prepare_processes`: the processes wanted and running, and the requests prepared by the serving process instead.
 - **Prompt ranks share the prefill by tokens, and a session returns to its rank.** With
   `--prefill-balance tokens` (or `DEEPINFER_SERVER_PREFILL_BALANCE=tokens`) a request goes to the prompt rank with the
   fewest prompt tokens left to compute instead of the fewest requests, its cache hit estimated from the prompts and
@@ -135,6 +146,9 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Fixed
 
+- **`deepseek-v4.1-flash` takes the extended Chat sampling controls too** (`top_k`, `min_p`, `logit_bias`,
+  `repetition_penalty`, `reasoning_budget_tokens`, `custom_params.thinking_budget`), as the server running under that
+  name already does from an edit that was not in the repository. Before, only `deepseek-v4.1-flash-1214` did.
 - **A strict schema is used as written**, as on DeepSeek's API, in Chat and Responses, for `json_schema` formats and
   for function tools. A schema with a field that is a `$ref` into `$defs`, which Pydantic and the OpenAI SDK write for
   a nested model, was answered 200 with an empty text: the service dropped `$defs`, so the engine got a schema it could

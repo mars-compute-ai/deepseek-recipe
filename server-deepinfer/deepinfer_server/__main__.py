@@ -12,6 +12,7 @@ from deepinfer_server.deepinfer_backend import WarmupConfig
 from deepinfer_server.engine_rank import RankConfig
 from deepinfer_server.output_schema import OutputSchema
 from deepinfer_server.prefill_balance import PrefillBalancer
+from deepinfer_server.preparation import PreparationPool
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
 
@@ -23,6 +24,7 @@ MAX_MODEL_LEN_DEFAULT = 524288
 START_LOGGER_NAME = "deepinfer_server.start"
 WARMUP_PREFILL_LENGTHS_DEFAULT = "4096,16384,32768,65536,100000,160000"
 HEARTBEAT_SECONDS_DEFAULT = 15.0
+PREPARE_THREADS_DEFAULT = 16
 # deepseek-recipe's bundled V4.1 tokenizer: the checkpoint's own file spells the image token differently
 TOKENIZER_DEFAULT = Path(__file__).resolve().parents[2] / "static" / "tokenizers" / "v41" / "tokenizer.json"
 
@@ -145,6 +147,25 @@ def main() -> None:
             "DEEPINFER_SERVER_PREFILL_AFFINITY_SLACK_TOKENS)"
         ),
     )
+    parser.add_argument(
+        "--prepare-processes",
+        type=int,
+        default=int(os.environ.get("DEEPINFER_SERVER_PREPARE_PROCESSES", "0")),
+        help=(
+            "prepare requests (parse, render, encode, resolve images) in this many processes instead of the serving "
+            "one, whose interpreter lock then stays with the answers; 0 (the default) prepares in the serving process; "
+            "default from DEEPINFER_SERVER_PREPARE_PROCESSES"
+        ),
+    )
+    parser.add_argument(
+        "--prepare-threads",
+        type=int,
+        default=int(os.environ.get("DEEPINFER_SERVER_PREPARE_THREADS", str(PREPARE_THREADS_DEFAULT))),
+        help=(
+            "the tokenizer's threads in each preparation process, where its own default is one per CPU "
+            f"(default {PREPARE_THREADS_DEFAULT}, or DEEPINFER_SERVER_PREPARE_THREADS)"
+        ),
+    )
     parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
     parser.add_argument(
@@ -158,6 +179,8 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
+    if args.prepare_processes < 0 or args.prepare_threads < 1:
+        parser.error("--prepare-processes must be at least 0 and --prepare-threads at least 1")
 
     access_logger = logging.getLogger(Service.LOGGER_NAME)
     access_logger.setLevel(logging.INFO)
@@ -262,6 +285,16 @@ def main() -> None:
         backend=backend,
         tokenizer=tokenizer,
     )
+    if args.prepare_processes:
+        # up long before the engine is ready; a request that no process can take is prepared in this one
+        service.prepare_in(
+            PreparationPool(
+                service.preparation_config(),
+                args.tokenizer,
+                num_processes=args.prepare_processes,
+                num_threads=args.prepare_threads,
+            )
+        )
     uvicorn.run(
         service.build_app(),
         host=args.host,
