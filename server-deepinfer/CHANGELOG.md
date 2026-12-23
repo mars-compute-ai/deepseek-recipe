@@ -9,6 +9,16 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Added
 
+- **Requests can be prepared in processes of their own.** With `--prepare-processes N` (or
+  `DEEPINFER_SERVER_PREPARE_PROCESSES=N`) reading a request, rendering and encoding its prompt and resolving its images
+  run in N processes instead of the serving one, whose interpreter lock then stays with the answers being sent. On the
+  8xB300 deployment that lock was taken 90% of the time with about 70 requests in flight, and 238 of the 337 ms of a
+  preparation were spent waiting. Answers, refusals and the prompt's tokens are the same. The default stays 0, the
+  serving process. `--prepare-threads` (`DEEPINFER_SERVER_PREPARE_THREADS`, default 16) bounds the tokenizer's threads
+  in each process, whose own default is one per CPU. A process that ends is replaced; the request it had is tried once
+  more on another and then refused with a 500, and the other requests go on. While no process is up the serving one
+  prepares, as before. The access log adds `prepare_wait_seconds`, the time a request waited for a free process, and
+  GET /info adds `prepare_processes`: the processes wanted and running.
 - **Prompt ranks share the prefill by tokens, and a session returns to its rank.** With
   `--prefill-balance tokens` (or `DEEPINFER_SERVER_PREFILL_BALANCE=tokens`) a request goes to the prompt rank with the
   fewest prompt tokens left to compute instead of the fewest requests, its cache hit estimated from the prompts and
