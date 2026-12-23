@@ -4,11 +4,13 @@ The serving process holds one interpreter lock for its event loop, which sends e
 threads that prepare requests (23 December 2026, 8xB300: a preparation of 337 ms spent 238 ms waiting)."""
 
 import dataclasses
+import errno
 import functools
 import json
 import logging
 import os
 import re
+import resource
 import signal
 import subprocess
 import sys
@@ -339,7 +341,7 @@ def test_info_and_the_access_log_tell_of_the_processes(pool: PreparationPool, ca
     here, there = build_service(), build_service()
     there.prepare_in(pool)
     assert TestClient(here.build_app()).get("/info").json()["prepare_processes"] is None
-    assert TestClient(there.build_app()).get("/info").json()["prepare_processes"] == {"wanted": 2, "running": 2}
+    assert TestClient(there.build_app()).get("/info").json()["prepare_processes"] == {"wanted": 2, "running": 2, "prepared_by_service": 0}
     for service in (here, there):
         assert post(service, *body_of("chat plain", stream=False)).status_code == 200
     line_here, line_there = (json.loads(record.getMessage()) for record in caplog.records if record.name == Service.LOGGER_NAME)
@@ -403,15 +405,20 @@ def test_images_come_back_whole(monkeypatch: pytest.MonkeyPatch) -> None:
     assert generation_there.list_token_ids == generation_here.list_token_ids
 
 
+def panic(_name: str):
+    # as PyO3 raises a Rust panic: not an Exception
+    raise BaseException("panicked")
+
+
 def build_fragile_handler(config: ServiceConfig, tokenizer_path: str):
-    """The real handler, but a request with CRASH_WORD ends its process and one with "raise" raises."""
+    """The real handler, but a request with CRASH_WORD ends its process and one with "panic" raises."""
     handler = _build_handler(config, tokenizer_path)
 
     def handle(header, body):
         if CRASH_WORD.encode() in body:
             os.kill(os.getpid(), signal.SIGKILL)
-        if b"raise-in-the-process" in body:
-            handler._service.protocol_named = lambda _name: 1 / 0
+        if b"panic-in-the-process" in body:
+            handler._service.protocol_named = panic
         return handler(header, body)
 
     return handle
@@ -442,14 +449,24 @@ def test_a_request_that_ends_its_process_is_refused_and_the_rest_go_on(caplog: p
         pool.close()
 
 
-def test_the_last_process_lost_does_not_bring_the_request_home() -> None:
+def test_a_request_that_ends_processes_never_reaches_the_service(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not when the last process went with it, and not when the client sends it again while none is up."""
     service = build_service()
-    pool = build_pool(service, num_processes=1, build_handler=build_fragile_handler)
+    pool = build_pool(service, num_processes=2, build_handler=build_fragile_handler)
     service.prepare_in(pool)
+    list_here = []
+    prepare_here = service.prepare_here
+    monkeypatch.setattr(service, "prepare_here", lambda *args: list_here.append(args[1]) or prepare_here(*args))
     try:
-        assert post(service, *chat_text(CRASH_WORD)).status_code == 500
-        # until the process is replaced the service prepares by itself
+        for _ in range(4):
+            assert post(service, *chat_text(CRASH_WORD)).status_code == 500
+        assert not list_here
+        # until a process is back the service prepares the others itself
         assert post(service, *chat_text("hi")).status_code == 200
+        wait_until(lambda: pool.report()["running"] == 2)
+        # remembered: the new processes do not get it
+        assert post(service, *chat_text(CRASH_WORD)).status_code == 500
+        assert pool.report()["running"] == 2
     finally:
         pool.close()
 
@@ -459,8 +476,8 @@ def test_an_unexpected_error_is_a_500_and_the_process_stays(pool: PreparationPoo
     fragile = build_pool(service, build_handler=build_fragile_handler)
     service.prepare_in(fragile)
     try:
-        assert post(service, *chat_text("raise-in-the-process")).status_code == 500
-        assert fragile.report() == {"wanted": 1, "running": 1}
+        assert post(service, *chat_text("panic-in-the-process")).status_code == 500
+        assert fragile.report() == {"wanted": 1, "running": 1, "prepared_by_service": 0}
     finally:
         fragile.close()
 
@@ -476,7 +493,7 @@ def test_processes_that_do_not_start_leave_the_service_preparing() -> None:
     try:
         assert post(service, *chat_text("hi")).status_code == 200
         time.sleep(1)
-        assert pool.report() == {"wanted": 1, "running": 0}
+        assert pool.report() == {"wanted": 1, "running": 0, "prepared_by_service": 1}
         assert post(service, *chat_text("hi")).status_code == 200
     finally:
         pool.close()
@@ -492,7 +509,10 @@ def test_errors_cross_with_their_fields(pool: PreparationPool) -> None:
     assert (refusal.value.status_code, refusal.value.param) == (400, "ignore_eos")
 
 
-def build_echo(delay_seconds: float = 0.0):
+def build_echo(delay_seconds: float = 0.0, max_file_bytes: int | None = None):
+    if max_file_bytes is not None:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (max_file_bytes, max_file_bytes))
+
     def handle(header, body):
         if header == "sleep":
             time.sleep(60)
@@ -506,8 +526,8 @@ def build_echo(delay_seconds: float = 0.0):
 def echo_pool():
     list_pools = []
 
-    def build(num_workers: int, call_seconds: float = 30.0, delay_seconds: float = 0.0) -> WorkerPool:
-        pool = WorkerPool(functools.partial(build_echo, delay_seconds), num_workers=num_workers, call_seconds=call_seconds)
+    def build(num_workers: int, call_seconds: float = 30.0, **map_echo) -> WorkerPool:
+        pool = WorkerPool(functools.partial(build_echo, **map_echo), num_workers=num_workers, call_seconds=call_seconds)
         list_pools.append(pool)
         wait_until(lambda: pool.num_running() == num_workers)
         return pool
@@ -543,13 +563,54 @@ def test_a_call_waits_for_a_free_process(echo_pool) -> None:
     assert max(answer.wait_seconds for answer in list_answers) > 0.3
 
 
-def test_an_idle_process_that_ends_is_replaced(echo_pool) -> None:
-    pool = echo_pool(2)
-    pid = pool.call("a", b"").reply[1]
-    os.kill(pid, signal.SIGKILL)
-    # at once: the call may get the dead process first and then goes to the other
-    assert pool.call("b", b"").reply[0] == "b"
-    wait_until(lambda: pool.num_running() == 2)
+def test_calls_that_take_long_do_not_hold_up_the_others(echo_pool) -> None:
+    pool = echo_pool(2, call_seconds=5)
+    with ThreadPoolExecutor(2) as executor:
+        list_slow = [executor.submit(pool.call, "sleep", b"") for _ in range(2)]
+        wait_until(lambda: not pool._list_free)
+        start_time = time.monotonic()
+        # returned to the caller, who does it
+        assert pool.call("a", b"") is None
+        assert time.monotonic() - start_time < WorkerPool.WAIT_SECONDS + 0.5
+        assert pool.num_returned() == 1
+        assert all(isinstance(slow.exception(), WorkerLost) for slow in list_slow)
+
+
+def test_idle_processes_that_end_cost_no_call(echo_pool) -> None:
+    pool = echo_pool(4)
+    for round_index in range(3):
+        wait_until(lambda: pool.num_running() == 4)
+        with pool._condition:
+            list_pids = [worker.process.pid for worker in pool._list_free[-3:]]
+        for pid in list_pids:
+            os.kill(pid, signal.SIGKILL)
+        # at once: more dead processes are picked than a call has tries
+        assert pool.call(round_index, b"x").reply[0] == round_index
+
+
+def test_full_shared_memory_leaves_the_call_to_the_caller(echo_pool, monkeypatch: pytest.MonkeyPatch) -> None:
+    pool = echo_pool(1, max_file_bytes=1_000_000)
+    pid = pool.call("a", b"x").reply[1]
+    # the answer is twice the body
+    assert pool.call("a", b"x" * 700_000) is None
+    pwrite = os.pwrite
+    monkeypatch.setattr(os, "pwrite", lambda *_: (_ for _ in ()).throw(OSError(errno.ENOSPC, "No space left on device")))
+    assert pool.call("a", b"x") is None
+    monkeypatch.setattr(os, "pwrite", pwrite)
+    # and the process is not blamed
+    assert pool.call("a", b"x").reply[1] == pid
+
+
+def test_a_terminated_process_is_not_replaced_at_once(echo_pool) -> None:
+    """The service's process group is being stopped."""
+    pool = echo_pool(1)
+    os.kill(pool.call("a", b"").reply[1], signal.SIGTERM)
+    wait_until(lambda: pool.num_running() == 0)
+    time.sleep(1.5)
+    assert not pool._list_started
+    start_time = time.monotonic()
+    pool.close()
+    assert time.monotonic() - start_time < 1
 
 
 def test_processes_ending_under_load_lose_no_file_descriptor(echo_pool) -> None:

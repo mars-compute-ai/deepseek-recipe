@@ -570,7 +570,7 @@ class Service:
         return replace(self._config, api_key=None, hold_decision_key=None, system_fingerprint=self._system_fingerprint)
 
     def prepare_in(self, preparation: "PreparationPool") -> None:
-        """Have requests prepared by the pool's processes from now on, and here only while none is up."""
+        """Have requests prepared by the pool's processes from now on, and here only those no process can take."""
         self._preparation = preparation
 
     @classmethod
@@ -814,7 +814,7 @@ class Service:
         body: bytes,
         request_id: str,
     ) -> PreparedRequest:
-        """Prepare a request: in a preparation process when the service has them and one is up, else here."""
+        """Prepare a request: in a preparation process when the service has them and one can take it, else here."""
         if self._preparation is not None:
             preparation = self._preparation.prepare(protocol.name, body, request_id, self._backend)
             if preparation is not None:

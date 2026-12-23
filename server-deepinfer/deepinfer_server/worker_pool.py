@@ -4,11 +4,10 @@ A call is a small picklable header and a body of bytes; its answer is a small pi
 and reply cross a pipe. The body and the parts cross a file in memory that the two processes share, so the calling thread
 moves them in one system call each, without the interpreter lock: written to a pipe, 50 MB of pictures would wait for the
 lock once per few hundred kilobytes, which is what a busy service has least of.
-
-Standard library only: a worker imports this module before it sets up its environment.
 """
 
 import atexit
+import hashlib
 import logging
 import multiprocessing
 import os
@@ -28,6 +27,14 @@ Handler = Callable[[object, bytes], tuple[object, list]]
 
 class WorkerLost(Exception):
     """No process could finish the call: it ended or ran out of time."""
+
+
+class _NotTaken(Exception):
+    """The worker ended before the call reached it."""
+
+
+class _NoRoom(Exception):
+    """The body or the answer did not fit into the shared file's file system."""
 
 
 @dataclass(frozen=True)
@@ -95,7 +102,13 @@ def _work(connection: Connection, path: str, factory: Callable[[], Handler], map
             header, size = connection.recv()
             (body,) = SharedFile.take(file, [size])
             reply, list_parts = handler(header, body)
-            connection.send((reply, SharedFile.write(file, list_parts)))
+            try:
+                list_sizes = SharedFile.write(file, list_parts)
+            except OSError:
+                os.ftruncate(file, 0)
+                connection.send(None)
+            else:
+                connection.send((reply, list_sizes))
             # a request's text and pictures are not kept while the worker waits for the next call
             del header, body, reply, list_parts
     except (EOFError, ConnectionError):
@@ -114,11 +127,11 @@ class _Worker:
         """Start the process, without waiting for its handler."""
         self.is_busy = False
         self.is_ended = False
+        self._connection, connection = context.Pipe()
         self._file, self._path = tempfile.mkstemp(
             prefix="deepinfer-worker-",
             dir="/dev/shm" if os.path.isdir("/dev/shm") else None,
         )
-        self._connection, connection = context.Pipe()
         self.process = context.Process(
             target=_work,
             args=(connection, self._path, factory, map_env),
@@ -147,11 +160,30 @@ class _Worker:
         """Have the worker answer one call.
 
         Raises:
+            _NotTaken: the worker had already ended, or ended without reading the body
+            _NoRoom: the shared file cannot hold the call or its answer; the worker is well
             TimeoutError: no answer in `seconds`
             EOFError, OSError: the worker ended
         """
-        self._connection.send((header, SharedFile.write(self._file, [body])[0]))
-        reply, list_sizes = self._receive(seconds)
+        try:
+            (size,) = SharedFile.write(self._file, [body])
+        except OSError as error:
+            os.ftruncate(self._file, 0)
+            raise _NoRoom(str(error)) from error
+        try:
+            self._connection.send((header, size))
+        except ConnectionError as error:
+            raise _NotTaken from error
+        try:
+            answer = self._receive(seconds)
+        except (EOFError, ConnectionError) as error:
+            # the worker empties the file as it reads it
+            if size and os.fstat(self._file).st_size == size:
+                raise _NotTaken from error
+            raise
+        if answer is None:
+            raise _NoRoom("the answer does not fit")
+        reply, list_sizes = answer
         return reply, SharedFile.take(self._file, list_sizes)
 
     def close(self) -> None:
@@ -168,17 +200,27 @@ class _Worker:
 class WorkerPool:
     """`num_workers` processes, each replaced when it ends.
 
-    A thread per process starts it, waits for its end and starts the next one. A call takes a free process, waiting for
-    one while all are busy. A process that ends under a call takes only that call with it, which gets one more try on
-    another process: it may have caused the end itself, so it is never handed back to run in the service.
+    A thread per process starts it, waits for its end and starts the next one. A call takes a free process, waiting a
+    moment for one while all are busy; past that the caller does the work itself, so calls that take long (pictures to
+    fetch from a slow host) do not hold up the others. A process that ends under a call takes only that call with it,
+    which gets one more try on another process. It may have caused the end itself, so from then on it is refused, not
+    handed back to run in the service, and so is the same body when the client sends it again.
     """
 
     NUM_TRIES = 2
+    WAIT_SECONDS = 1.0
+    # a call that lost its process cannot fall back on the service, so it waits longer for its second one
+    RETRY_WAIT_SECONDS = 10.0
+    # how long, and how many, bodies that ended their processes are remembered
+    REFUSE_SECONDS = 600.0
+    MAX_REFUSED = 1024
     START_SECONDS = 300.0
     # a process that ends this soon after its start is replaced after a pause, doubled each time up to the longest
     SHORT_LIFE_SECONDS = 30.0
     FIRST_PAUSE_SECONDS = 1.0
     LONGEST_PAUSE_SECONDS = 60.0
+    # after SIGTERM, which the whole process group gets when the service is being stopped
+    TERMINATED_PAUSE_SECONDS = 10.0
     CLOSE_SECONDS = 5.0
 
     def __init__(
@@ -208,6 +250,9 @@ class WorkerPool:
         # the last one freed is the next one used: its caches are warm
         self._list_free: list[_Worker] = []
         self._closed = threading.Event()
+        self._num_returned = 0
+        # digests of bodies that ended their processes, oldest first, with the time each is forgotten
+        self._map_refused: dict[bytes, float] = {}
         self._logger = logging.getLogger(LOGGER_NAME)
         self._list_keepers = [
             threading.Thread(target=self._keep_one, name=f"worker-keeper-{index}", daemon=True) for index in range(num_workers)
@@ -222,22 +267,30 @@ class WorkerPool:
         with self._condition:
             return len(self._list_running)
 
+    def num_returned(self) -> int:
+        """The calls returned to their callers so far because no process could take them."""
+        with self._condition:
+            return self._num_returned
+
     def call(self, header: object, body: bytes) -> WorkerAnswer | None:
         """Answer one call in a worker, blocking the calling thread.
 
         Returns:
-            the answer, or None when no process is up, so that the caller does the work itself
+            the answer, or None when no process can take the call (none is up or free, or the shared memory is full), so
+            that the caller does the work itself
 
         Raises:
-            WorkerLost: the processes given the call ended, or it ran out of time
+            WorkerLost: the processes given the call ended, it ran out of time, or its body has ended processes before
         """
+        self._check_refused(body)
         start_time = time.monotonic()
         cause: Exception | None = None
-        for _ in range(self.NUM_TRIES):
-            worker = self._take()
+        num_lost = 0
+        while num_lost < self.NUM_TRIES:
+            worker = self._take(self.WAIT_SECONDS if cause is None else self.RETRY_WAIT_SECONDS)
             if worker is None:
                 if cause is None:
-                    return None
+                    return self._returned()
                 break
             wait_seconds = time.monotonic() - start_time
             is_sound = False
@@ -245,15 +298,48 @@ class WorkerPool:
                 reply, list_parts = worker.call(header, body, self._call_seconds)
                 is_sound = True
                 return WorkerAnswer(reply, list_parts, wait_seconds)
+            except _NotTaken:
+                # it ended while it was free, which says nothing about this call
+                continue
+            except _NoRoom as error:
+                is_sound = True
+                self._logger.warning("the shared memory is full: %s", error)
+                if cause is None:
+                    return self._returned()
+                break
             except TimeoutError as error:
                 # another try would take as long
-                cause = error
-                break
+                raise WorkerLost(str(error)) from error
             except (EOFError, OSError) as error:
                 cause = error
+                num_lost += 1
             finally:
                 self._give_back(worker, is_sound)
+        self._refuse(body)
         raise WorkerLost(f"the process ended: {type(cause).__name__} {cause}") from cause
+
+    def _returned(self) -> None:
+        """Count a call its caller has to do itself."""
+        with self._condition:
+            self._num_returned += 1
+
+    def _refuse(self, body: bytes) -> None:
+        """Remember a body whose call ended its processes."""
+        digest = hashlib.sha256(body).digest()
+        with self._condition:
+            self._map_refused.pop(digest, None)
+            self._map_refused[digest] = time.monotonic() + self.REFUSE_SECONDS
+            if len(self._map_refused) > self.MAX_REFUSED:
+                del self._map_refused[next(iter(self._map_refused))]
+
+    def _check_refused(self, body: bytes) -> None:
+        """Raise WorkerLost for a body that ended its processes not long ago."""
+        if not self._map_refused:
+            return
+        digest = hashlib.sha256(body).digest()
+        with self._condition:
+            if self._map_refused.get(digest, 0.0) > time.monotonic():
+                raise WorkerLost("the same body ended its processes before")
 
     def close(self) -> None:
         """End every process and start no more."""
@@ -267,13 +353,12 @@ class WorkerPool:
         for keeper in self._list_keepers:
             keeper.join(max(0.0, end_time - time.monotonic()))
 
-    def _take(self) -> _Worker | None:
-        """A free process, waiting while all are busy; None when none is up."""
+    def _take(self, seconds: float) -> _Worker | None:
+        """A free process, waiting up to `seconds` while all are busy; None when there is none, or none is up."""
         with self._condition:
-            while not self._list_free:
-                if not self._list_running or self._closed.is_set():
-                    return None
-                self._condition.wait()
+            self._condition.wait_for(lambda: self._list_free or not self._list_running or self._closed.is_set(), seconds)
+            if not self._list_free or self._closed.is_set():
+                return None
             worker = self._list_free.pop()
             worker.is_busy = True
             return worker
@@ -296,10 +381,14 @@ class WorkerPool:
         pause_seconds = self.FIRST_PAUSE_SECONDS
         while not self._closed.is_set():
             start_time = time.monotonic()
+            exit_code = None
             try:
-                reason = self._run_one()
+                verb, exit_code = self._run_one()
+                reason = f"{verb}, exit code {exit_code}"
             except OSError as error:
                 reason = f"did not start: {error}"
+            if exit_code == -signal.SIGTERM and self._closed.wait(self.TERMINATED_PAUSE_SECONDS):
+                return
             if self._closed.is_set():
                 return
             self._logger.warning("a worker process %s; starting another", reason)
@@ -309,8 +398,8 @@ class WorkerPool:
             else:
                 pause_seconds = self.FIRST_PAUSE_SECONDS
 
-    def _run_one(self) -> str:
-        """Start a process, offer it to calls until it ends, and return how it ended."""
+    def _run_one(self) -> tuple[str, int | None]:
+        """Start a process, offer it to calls until it ends, and return how it ended and its exit code."""
         worker = _Worker(self._context, self._factory, self._map_env)
         with self._condition:
             self._list_started.append(worker)
@@ -338,4 +427,4 @@ class WorkerPool:
                 worker.close()
             # a caller waiting for a free process learns when none is up
             self._condition.notify_all()
-        return f"{verb}, exit code {worker.process.exitcode}"
+        return verb, worker.process.exitcode

@@ -195,7 +195,8 @@ class _PreparationHandler:
             return self._prepare(call, body)
         except (ConversionError, ServiceError) as error:
             return _Refused.of(error), []
-        except Exception:
+        except BaseException:
+            # a panic in the recipe's Rust is no Exception; in the service it fails its request alone, so it does here
             return _Failed(traceback.format_exc()), []
 
     def _prepare(self, call: _Call, body: bytes) -> tuple[_Prepared, list]:
@@ -227,8 +228,9 @@ def _build_handler(config: ServiceConfig, tokenizer_path: str) -> Handler:
 class PreparationPool:
     """The service's side: requests out, prepared requests back."""
 
-    # far past the slowest preparation seen (4.7 s, with pictures to fetch): only a stuck process reaches it
-    CALL_SECONDS = 120.0
+    # past the image fetcher's own worst case, four attempts of 60 s on a link that never answers, whose refusal names
+    # the image; the slowest preparation seen took 4.7 s
+    CALL_SECONDS = 300.0
     LOST_MESSAGE = "The request could not be prepared."
 
     def __init__(
@@ -239,7 +241,7 @@ class PreparationPool:
         num_threads: int,
         build_handler: Callable[[ServiceConfig, str], Handler] = _build_handler,
     ) -> None:
-        """Begin starting the processes; until one is up, `prepare` returns None.
+        """Begin starting the processes, without waiting for them.
 
         Args:
             config: the service's configuration (`Service.preparation_config`)
@@ -263,7 +265,7 @@ class PreparationPool:
         """Prepare a request in a process, blocking the calling thread.
 
         Returns:
-            the prepared request, or None when no process is up: the service then prepares it itself
+            the prepared request, or None when no process can take it (`WorkerPool.call`): the service then prepares it
 
         Raises:
             ConversionError, ServiceError: as `Service.prepare_here`; also a ServiceError when the processes given the
@@ -304,8 +306,12 @@ class PreparationPool:
         )
 
     def report(self) -> dict:
-        """The processes wanted and up, for GET /info."""
-        return {"wanted": self._pool.num_workers, "running": self._pool.num_running()}
+        """The processes wanted and up, and the requests they could not take, for GET /info."""
+        return {
+            "wanted": self._pool.num_workers,
+            "running": self._pool.num_running(),
+            "prepared_by_service": self._pool.num_returned(),
+        }
 
     def close(self) -> None:
         """End the processes."""

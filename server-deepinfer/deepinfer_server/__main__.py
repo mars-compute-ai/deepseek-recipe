@@ -286,7 +286,7 @@ def main() -> None:
         tokenizer=tokenizer,
     )
     if args.prepare_processes:
-        # up long before the engine is ready; a request that finds none up is prepared in this process
+        # up long before the engine is ready; a request that no process can take is prepared in this one
         service.prepare_in(
             PreparationPool(
                 service.preparation_config(),
