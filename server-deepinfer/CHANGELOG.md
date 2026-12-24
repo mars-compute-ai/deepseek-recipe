@@ -172,6 +172,17 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   than 256 KB is not enforced. A parameter name the schema allows but does not declare may hold ASCII letters, digits
   and `_` only.
 
+- **Strict tools no longer enforce a `pattern`, nor the length limits of a text parameter**, as on DeepSeek's `/beta`
+  address. The model still reads them in the prompt. The engine's grammar library is slow with such rules, and it let a
+  wrong parameter pass as part of a text with a length limit when a right one followed; what follows such a text is now
+  held to the schema. For the same reason a text parameter is held to a `format` only when it is `date`, `date-time`,
+  `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `time`, `uri`, `uri-reference` or `uuid`. Length limits and formats
+  of text inside an object or a list stay enforced, unless a text parameter shares the definition. The schema of a
+  `json_schema` format is enforced as before.
+
+- **A strict tool whose `$defs` or `definitions` have a name that is not ASCII is answered** instead of a 500. Its
+  schema is not enforced.
+
 - **More schemas are accepted**, as on DeepSeek's API, strict or not: a `pattern` that is no valid regular expression, a
   `$ref` that finds no target, an unknown `$schema`, and tool parameters without `type: "object"` at the top (`{}`, a
   `$ref`, an `anyOf`). They were a 400. Tool parameters of another type, such as `string`, still are.

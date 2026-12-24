@@ -11,8 +11,10 @@ before they set up their environment, and xgrammar brings torch with it. `preloa
 
 import json
 import logging
+import re
 from collections.abc import Callable
 from functools import lru_cache
+from urllib.parse import unquote
 
 
 class OutputSchema:
@@ -126,8 +128,10 @@ class StrictTools:
     """The calls that tools with `strict: true` allow, as a grammar.
 
     The answer may be text, then at most one DSML tool-call block, as the model writes it without a grammar. Inside the
-    block each call names one of the tools and its parameters meet that tool's schema, in the schema's order. DeepSeek's
-    `/beta` address enforces strict tools this way too; its normal address does not.
+    block each call names one of the tools and its parameters meet that tool's schema, in the schema's order, except for
+    some rules of text (`_loosen_texts`): patterns, and the length limits and some formats of a parameter's own text.
+    DeepSeek's `/beta` address enforces strict tools too, but no pattern or length limit; its normal address enforces
+    nothing.
     """
 
     DSML = "｜DSML｜"
@@ -140,6 +144,21 @@ class StrictTools:
     # longer tool lists are not enforced: the engine took 1.6 s to compile the grammar of 164 KB of tools and 7.5 s for
     # 453 KB, and ends a request whose grammar takes it 20 s
     MAX_CHARS = 262144
+    # a text limited to more characters than this is counted in the log
+    LONG_TEXT = 128
+    SET_LENGTH_KEYWORDS = frozenset({"maxLength", "minLength"})
+    # the formats a parameter's own text is held to: xgrammar is fast with them, and their text cannot run past its end
+    # tag. It reads a format it does not know as any text
+    SET_TEXT_FORMATS = frozenset({
+        "date", "date-time", "duration", "email", "hostname", "ipv4", "ipv6", "time", "uri", "uri-reference", "uuid",
+    })
+    # the keywords of a tool's parameters that describe a value or a name standing directly in the call
+    SET_DIRECT_KEYWORDS = frozenset({
+        "additionalProperties", "items", "patternProperties", "prefixItems", "properties", "propertyNames",
+        "unevaluatedItems", "unevaluatedProperties",
+    })
+    # where a schema stands: it is the parameters together, a value or name in the call, or inside such a value
+    PLACE_PARAMETERS, PLACE_TEXT, PLACE_INSIDE = "parameters", "text", "inside"
 
     @classmethod
     def grammar(cls, tools: str, start: str, is_parallel: bool) -> str | None:
@@ -161,9 +180,13 @@ class StrictTools:
         import xgrammar  # noqa: PLC0415
 
         list_tags = []
+        num_long, num_patterns = 0, 0
         for tool in json.loads(tools):
             function = tool["function"]
             schema = function["parameters"]
+            num_long_here, num_patterns_here = cls._loosen_texts(schema)
+            num_long += num_long_here
+            num_patterns += num_patterns_here
             if not cls._compiles_as_parameters(schema):
                 schema = OutputSchema.reduce(schema, cls._compiles_as_parameters)
             list_tags.append({
@@ -172,6 +195,13 @@ class StrictTools:
                 "content": cls._parameters(schema),
                 "end": f"</{cls.DSML} invoke>\n",
             })
+        if num_long or num_patterns:
+            logging.getLogger(OutputSchema.LOGGER_NAME).warning(
+                "strict tools with %d texts limited to over %d characters and %d patterns, which are not enforced",
+                num_long,
+                cls.LONG_TEXT,
+                num_patterns,
+            )
         calls = {
             "type": "tags_with_separator",
             "tags": list_tags,
@@ -196,11 +226,81 @@ class StrictTools:
             grammar = str(xgrammar.Grammar.from_structural_tag({"type": "structural_tag", "format": answer}))
             # the engine takes the grammar as text, so the text is what must compile
             xgrammar.Grammar.from_ebnf(grammar)
-        except RuntimeError:
+        except (RuntimeError, UnicodeDecodeError):
+            # UnicodeDecodeError: xgrammar cuts a definition's name that is not ASCII inside a character
             # the error can quote the request, so it stays out of the log
             logging.getLogger(OutputSchema.LOGGER_NAME).error("a request's strict tools are not enforced: no grammar compiles")
             return None
         return grammar
+
+    @classmethod
+    def _loosen_texts(cls, schema: dict | bool) -> tuple[int, int]:
+        """Take the rules of text that xgrammar enforces slowly or loosely off a tool's schema, in place.
+
+        No `pattern` is enforced: what one costs xgrammar 0.2.9 does not show in it.
+
+        A parameter's own value and its name stand in the call as plain text, which ends at a tag. There xgrammar is
+        slow with a length limit as well (mlc-ai/xgrammar#1094), and lets a text with a limit, or with some formats, run
+        past that tag, over the parameters after it: a wrong value passes when a right one follows. Such a text loses
+        its limits, and its format unless it is one of SET_TEXT_FORMATS; what follows it is then held to the schema.
+        Where `schema` is no object, itself and its items are plain text as well.
+
+        Text further inside is JSON, whose length limits and formats stay, except in a definition that a parameter's own
+        text refers to as well. The names under `patternProperties` stay as they are.
+
+        Args:
+            schema: the tool's parameters; changed in place
+
+        Returns:
+            how many texts had a length limit above LONG_TEXT, and how many patterns were taken off
+        """
+        num_long, num_patterns = 0, 0
+        list_pending = [(schema, cls.PLACE_PARAMETERS)]
+        set_seen = set()
+        while list_pending:
+            node, place = list_pending.pop()
+            if not isinstance(node, dict) or (id(node), place) in set_seen:
+                continue
+            set_seen.add((id(node), place))
+            if place != cls.PLACE_INSIDE:
+                list_limits = [node.pop(keyword) for keyword in cls.SET_LENGTH_KEYWORDS & node.keys()]
+                num_long += any(isinstance(limit, (int, float)) and limit > cls.LONG_TEXT for limit in list_limits)
+                if "format" in node and str(node["format"]) not in cls.SET_TEXT_FORMATS:
+                    del node["format"]
+            num_patterns += node.pop("pattern", None) is not None
+            for keyword, value in node.items():
+                if keyword in ("allOf", "anyOf", "oneOf"):
+                    inner_place = place
+                elif place == cls.PLACE_PARAMETERS and keyword in cls.SET_DIRECT_KEYWORDS:
+                    inner_place = cls.PLACE_TEXT
+                else:
+                    inner_place = cls.PLACE_INSIDE
+                if keyword in OutputSchema.SET_LIST_KEYWORDS and isinstance(value, list):
+                    list_pending += [(member, inner_place) for member in value]
+                elif keyword in OutputSchema.SET_MAP_KEYWORDS and isinstance(value, dict):
+                    # a definition counts where something refers to it
+                    if keyword not in ("$defs", "definitions"):
+                        list_pending += [(member, inner_place) for member in value.values()]
+                elif keyword in OutputSchema.SET_SCHEMA_KEYWORDS:
+                    list_pending.append((value, inner_place))
+            list_pending.append((cls._referenced(schema, node.get("$ref")), place))
+        return num_long, num_patterns
+
+    @staticmethod
+    def _referenced(schema: dict | bool, reference) -> dict | bool | None:
+        """The part of `schema` that a `$ref` inside it names (`#` and a JSON pointer), or None."""
+        if not isinstance(reference, str) or not (reference == "#" or reference.startswith("#/")):
+            return None
+        node = schema
+        for step in unquote(reference[1:]).split("/")[1:]:
+            step = step.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, dict) and step in node:
+                node = node[step]
+            elif isinstance(node, list) and re.fullmatch(r"[0-9]{1,9}", step) and int(step) < len(node):
+                node = node[int(step)]
+            else:
+                return None
+        return node
 
     @classmethod
     def _parameters(cls, schema: dict | bool) -> dict:
