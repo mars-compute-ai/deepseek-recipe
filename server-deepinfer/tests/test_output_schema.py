@@ -261,6 +261,140 @@ def test_strict_tools_with_unusual_schemas(compiler, schema, map_good, map_bad) 
     assert not is_allowed(compiler, grammar, call_block(("pick", {"colour": "zebra"})))
 
 
+LONG = StrictTools.LONG_TEXT + 1
+LIMITED_TEXT = {"type": "string", "minLength": 2, "maxLength": 4000, "pattern": "^.{1,4000}$", "format": "markdown"}
+
+
+def grammar_of(schema) -> str:
+    """The grammar of one strict tool, `t`, with `schema`."""
+    return StrictTools.grammar(json.dumps(chat_tools(list_tools=[("t", schema)])), StrictTools.START_TEXT, True)
+
+
+@pytest.mark.parametrize(
+    "place",
+    [
+        lambda text: field(text),
+        lambda text: field({"anyOf": [text, {"type": "null"}]}),
+        lambda text: field({"oneOf": [text, {"type": "integer"}]}),
+        lambda text: field({"allOf": [text]}),
+        lambda text: field({**text, "type": ["string", "null"]}),
+        lambda text: field({"$ref": "#/$defs/T"}, **{"$defs": {"T": text}}),
+        lambda text: field({"$ref": "#/definitions/a~1b%20c"}, definitions={"a/b c": text}),
+        lambda text: field({"$ref": "#/$defs/T/anyOf/1"}, **{"$defs": {"T": {"anyOf": [{"type": "null"}, text]}}}),
+        lambda text: field({"anyOf": [{"$ref": "#/$defs/U"}]}, **{"$defs": {"U": {"$ref": "#/$defs/T"}, "T": text}}),
+        lambda text: {"type": "object", "additionalProperties": text},
+        lambda text: {"type": "object", "properties": {}, "unevaluatedProperties": text},
+        lambda text: {"type": "object", "patternProperties": {"^x": text}, "additionalProperties": False},
+        lambda text: {"type": "object", "propertyNames": text, "additionalProperties": TEXT},
+        lambda text: {"$ref": "#/$defs/R", "$defs": {"R": field(text)}},
+        lambda text: {"anyOf": [field(text), field({"type": "integer"})]},
+        lambda text: {"allOf": [field(text)]},
+        lambda text: {"$ref": "#/$defs/N", "$defs": {"N": {"type": "object", "properties": {
+            "p": {"anyOf": [text, {"$ref": "#/$defs/N"}]}}}}},
+        lambda text: {"anyOf": [{"type": "object", "properties": {"q": TEXT}}, text]},
+        lambda text: {"$ref": "#/$defs/L", "$defs": {"L": {"type": "array", "items": text}}},
+        lambda text: {"$ref": "#/$defs/L", "$defs": {"L": {"type": "array", "prefixItems": [text], "items": False}}},
+    ],
+    ids=["plain", "nullable", "one_of", "all_of", "type_list", "ref", "ref_escaped", "ref_index", "ref_chain",
+         "additional", "unevaluated", "pattern_properties", "names", "root_ref", "root_any_of", "root_all_of",
+         "recursive", "root_text", "root_list", "root_prefix_items"],
+)
+def test_rules_of_a_text_parameter_are_left_out(place) -> None:
+    """In each place; the grammar is that of the tool without them."""
+    assert grammar_of(place(LIMITED_TEXT)) == grammar_of(place(TEXT))
+
+
+@pytest.mark.parametrize(
+    "reference",
+    ["#", "#/properties/p", "#/$defs/None", "#/anyOf/1", f"#/anyOf/{'9' * 5000}", "#/anyOf/²", "#/anyOf/-1",
+     "#/type/obj", "#anchor", "http://example.com/s", 5],
+    ids=["root", "itself", "nothing", "index_past_end", "index_of_5000_digits", "index_no_digit", "index_negative",
+         "inside_a_text", "anchor", "other_document", "no_text"],
+)
+def test_the_search_for_limits_ends_on_any_reference(reference) -> None:
+    """A request with such a reference is answered, as before."""
+    schema = {**field({"$ref": reference}), "anyOf": [{}]}
+    assert StrictTools._loosen_texts(schema) == (0, 0)
+    assert schema == {**field({"$ref": reference}), "anyOf": [{}]}
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [{"minLength": 1}, {"maxLength": 50}, {"minLength": LONG}, {"maxLength": 4000.0}, {"pattern": r"^[\s\S]*$"},
+     {"pattern": "^[^]*$"}, {"pattern": r"^[^\x1b]*$"}, {"pattern": r"\bx"}, {"pattern": "("},
+     {"pattern": r"^(https?:\/\/)?([\da-z\.-]+)\.([a-z\.]{2,6})([\/\w \.-]*)*\/?$"}, {"format": "markdown"},
+     {"format": "json-pointer"}, {"format": "uri-template"}, {"format": ["email"]}],
+    ids=["min", "max", "long_min", "float", "any_text", "empty_class", "escape", "word_boundary", "malformed", "url",
+         "unknown_format", "json_pointer", "uri_template", "format_no_text"],
+)
+def test_the_parameters_after_a_text_without_its_rules_meet_the_schema(compiler, rules: dict) -> None:
+    """The text ends at its tag. With some of these rules xgrammar read the tag as more text, and a wrong value passed
+    before a right one."""
+    def tool(text: dict) -> str:
+        return grammar_of({"type": "object", "required": ["text", "kind"], "additionalProperties": False,
+                           "properties": {"text": text, "kind": {"enum": ["a", "b"]}}})
+
+    grammar = tool({**TEXT, **rules})
+    assert grammar == tool(TEXT)
+    good = call_block(("t", {"text": "x y", "kind": "a"}))
+    kind = f'<{DSML} parameter name="kind" string="true">a</{DSML} parameter>\n'
+    assert good.count(kind) == 1 and is_allowed(compiler, grammar, good)
+    for wrong in (kind.replace(">a<", ">zebra<"), kind.replace("kind", "size")):
+        assert not is_allowed(compiler, grammar, good.replace(kind, wrong + kind))
+
+
+@pytest.mark.parametrize(
+    ("name", "good", "bad"),
+    [("uuid", "123e4567-e89b-12d3-a456-426614174000", "123e4567"), ("email", "anna@example.org", "anna"),
+     ("date", "2026-12-24", "24-12-2026"), ("ipv4", "10.0.0.1", "10.0.0")],
+)
+def test_a_known_format_is_enforced(compiler, name: str, good: str, bad: str) -> None:
+    grammar = grammar_of(field({**TEXT, "format": name, "maxLength": 254}))
+    assert is_allowed(compiler, grammar, call_block(("t", {"p": good})))
+    assert not is_allowed(compiler, grammar, call_block(("t", {"p": bad})))
+
+
+def test_text_inside_an_object_or_a_list_loses_only_its_pattern(compiler) -> None:
+    def tool(inner: dict) -> dict:
+        return {"type": "object", "additionalProperties": False, "properties": {
+            "map": field(inner), "list": {"type": "array", "items": inner}}}
+
+    grammar = grammar_of(tool({**TEXT, "maxLength": LONG}))
+    for size, is_accepted in ((LONG, True), (LONG + 1, False)):
+        assert is_allowed(compiler, grammar, call_block(("t", {"map": {"p": "a" * size}}))) == is_accepted
+        assert is_allowed(compiler, grammar, call_block(("t", {"list": ["a" * size]}))) == is_accepted
+    assert grammar_of(tool({**TEXT, "pattern": "^x$"})) == grammar_of(tool(TEXT))
+
+
+def test_any_name_can_still_be_written_where_a_pattern_for_names_is_left_out(compiler) -> None:
+    grammar = grammar_of({"type": "object", "propertyNames": {"pattern": "^x-[a-z]+$"}, "additionalProperties": TEXT})
+    assert is_allowed(compiler, grammar, call_block(("t", {"x-trace": "1"})))
+
+
+def test_a_name_or_a_value_that_looks_like_a_rule_is_kept() -> None:
+    def grammar(maximum: int) -> str:
+        value = {"const": {"maxLength": maximum, "pattern": "x"}}
+        return grammar_of({"type": "object", "properties": {"maxLength": TEXT, "pattern": TEXT, "p": value}})
+
+    assert "maxLength" in grammar(4000) and grammar(4000) != grammar(5000)
+
+
+@pytest.mark.parametrize("schema", [LIMITED_TEXT, field(LIMITED_TEXT)], ids=["text", "object"])
+def test_the_schema_of_a_json_answer_keeps_every_rule(schema: dict) -> None:
+    assert engine_schema(schema, strict=True) == schema
+
+
+def test_the_model_still_reads_the_rules_that_are_left_out(caplog) -> None:
+    def prompt(strict: bool, *list_texts: dict) -> list[int]:
+        list_tools = [(f"t{index}", field(text)) for index, text in enumerate(list_texts)]
+        return tool_request("chat_completions", chat_tools(strict, list_tools), False).list_token_ids
+
+    list_limited = [{**TEXT, "maxLength": 4321}, {**TEXT, "maxLength": 4322}, {**TEXT, "pattern": "^.{1,4323}$"}]
+    assert prompt(True, *list_limited) == prompt(False, *list_limited) != prompt(True, TEXT, TEXT, TEXT)
+    message = "strict tools with 2 texts limited to over 128 characters and 1 patterns, which are not enforced"
+    assert message in caplog.text
+
+
 def tool_request(protocol: str, tools: list[dict], is_thinking: bool, **map_extra):
     """The request the backend gets for a body with `tools`."""
     if protocol == "chat_completions":
@@ -346,6 +480,13 @@ def test_the_same_tools_are_turned_into_a_grammar_once() -> None:
 def test_a_tool_list_too_long_to_enforce_is_served_free() -> None:
     long = {"type": "object", "description": "d" * StrictTools.MAX_CHARS}
     assert tool_request("chat_completions", chat_tools(list_tools=[("long", long)]), False).tool_call_grammar is None
+
+
+@pytest.mark.parametrize("name", ["颜色", "é"])
+def test_a_strict_tool_with_a_definition_name_that_is_not_ascii_is_served_free(name: str) -> None:
+    """The grammar library cannot write its grammar as text; the request was answered with a 500."""
+    schema = field({"$ref": f"#/$defs/{name}"}, **{"$defs": {name: {"enum": ["a", "b"]}}})
+    assert tool_request("chat_completions", chat_tools(list_tools=[("t", schema)]), False).tool_call_grammar is None
 
 
 def test_the_service_modules_do_not_bring_the_grammar_library() -> None:
