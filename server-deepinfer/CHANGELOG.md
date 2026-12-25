@@ -180,9 +180,6 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   of text inside an object or a list stay enforced, unless a text parameter shares the definition. The schema of a
   `json_schema` format is enforced as before.
 
-- **A strict tool whose `$defs` or `definitions` have a name that is not ASCII is answered** instead of a 500. Its
-  schema is not enforced.
-
 - **More schemas are accepted**, as on DeepSeek's API, strict or not: a `pattern` that is no valid regular expression, a
   `$ref` that finds no target, an unknown `$schema`, and tool parameters without `type: "object"` at the top (`{}`, a
   `$ref`, an `anyOf`). They were a 400. Tool parameters of another type, such as `string`, still are.

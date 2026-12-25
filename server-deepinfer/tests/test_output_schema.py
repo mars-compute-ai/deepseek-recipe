@@ -1,6 +1,7 @@
 """What of a request's JSON Schema the engine is asked to enforce: schemas that do not compile, and strict tools."""
 
 import json
+import locale
 import subprocess
 import sys
 from pathlib import Path
@@ -482,11 +483,35 @@ def test_a_tool_list_too_long_to_enforce_is_served_free() -> None:
     assert tool_request("chat_completions", chat_tools(list_tools=[("long", long)]), False).tool_call_grammar is None
 
 
-@pytest.mark.parametrize("name", ["颜色", "é"])
-def test_a_strict_tool_with_a_definition_name_that_is_not_ascii_is_served_free(name: str) -> None:
-    """The grammar library cannot write its grammar as text; the request was answered with a 500."""
-    schema = field({"$ref": f"#/$defs/{name}"}, **{"$defs": {name: {"enum": ["a", "b"]}}})
-    assert tool_request("chat_completions", chat_tools(list_tools=[("t", schema)]), False).tool_call_grammar is None
+@pytest.fixture
+def _names_as_on_linux():
+    """macOS counts single bytes of a letter outside ASCII as letters, and there xgrammar cuts a name inside one."""
+    before = locale.setlocale(locale.LC_CTYPE)
+    if sys.platform == "darwin":
+        locale.setlocale(locale.LC_CTYPE, "C")
+    yield
+    locale.setlocale(locale.LC_CTYPE, before)
+
+
+@pytest.mark.usefixtures("_names_as_on_linux")
+@pytest.mark.parametrize("keyword", ["$defs", "definitions"])
+@pytest.mark.parametrize(("name", "other"), [("颜色", "尺寸"), ("é", "è"), ("颜色size", "size")],
+                         ids=["chinese", "accents", "partly_ascii"])
+def test_definitions_with_names_that_are_not_ascii_are_enforced(compiler, keyword: str, name: str, other: str) -> None:
+    """xgrammar leaves the letters out of its rules' names, so two names can become one; each keeps its own values."""
+    schema = {"type": "object", "required": ["p", "q"],
+              "properties": {"p": {"$ref": f"#/{keyword}/{name}"}, "q": {"$ref": f"#/{keyword}/{other}"}},
+              keyword: {name: {"enum": ["a", "b"]}, other: {"enum": ["c", "d"]}}}
+    grammar = tool_request("chat_completions", chat_tools(list_tools=[("t", schema)]), False).tool_call_grammar
+    assert is_allowed(compiler, grammar, call_block(("t", {"p": "a", "q": "d"})))
+    for map_bad in ({"p": "c", "q": "d"}, {"p": "a", "q": "b"}, {"p": "zebra", "q": "d"}, {"p": "a"}):
+        assert not is_allowed(compiler, grammar, call_block(("t", map_bad)))
+
+
+def test_a_strict_tool_whose_grammar_is_no_text_is_served_free(monkeypatch) -> None:
+    """What a name cut inside a letter does on macOS: the request is answered, not a 500."""
+    monkeypatch.setattr(xgrammar.Grammar, "__str__", lambda _: b"\xe9".decode())
+    assert tool_request("chat_completions", chat_tools(list_tools=[("cut", field(TEXT))]), False).tool_call_grammar is None
 
 
 def test_the_service_modules_do_not_bring_the_grammar_library() -> None:

@@ -227,7 +227,8 @@ class StrictTools:
             # the engine takes the grammar as text, so the text is what must compile
             xgrammar.Grammar.from_ebnf(grammar)
         except (RuntimeError, UnicodeDecodeError):
-            # UnicodeDecodeError: xgrammar cuts a definition's name that is not ASCII inside a character
+            # UnicodeDecodeError: on macOS xgrammar can cut a definition's name that is not ASCII inside a letter; on
+            # Linux it leaves such letters out, and the schema is enforced
             # the error can quote the request, so it stays out of the log
             logging.getLogger(OutputSchema.LOGGER_NAME).error("a request's strict tools are not enforced: no grammar compiles")
             return None
