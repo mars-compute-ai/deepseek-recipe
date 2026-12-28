@@ -117,8 +117,8 @@ class Link:
         Args:
             connection: this end of a two-way pipe
             receive: called on the reading thread with each message of the other end, in order
-            lost: called on the reading thread, once, when the other end is gone or a message of its could not be
-                taken: whoever waits for the messages after it would wait for ever
+            lost: called on one of the link's threads when the other end is gone, or when a message could not be taken
+                or sent: whoever waits for it, or for those after it, would wait for ever
             name: names the threads
         """
         self._connection = connection
@@ -144,12 +144,23 @@ class Link:
         """Send what was posted, then no more."""
         self._outgoing.put(None)
 
+    def wait_read(self, seconds: float) -> bool:
+        """Wait until everything the other end sent before it ended has been taken. False if that took too long."""
+        self._reader.join(seconds)
+        return not self._reader.is_alive()
+
     def _send(self) -> None:
         while True:
             message = self._outgoing.get()
             if message is None:
                 return
-            payload = message if isinstance(message, bytes) else pickle.dumps(message, pickle.HIGHEST_PROTOCOL)
+            try:
+                payload = message if isinstance(message, bytes) else pickle.dumps(message, pickle.HIGHEST_PROTOCOL)
+            except Exception:
+                # whoever waits for an answer to it would wait for ever
+                logging.getLogger(LOGGER_NAME).exception("%s: a message could not be sent", self._sender.name)
+                self._lost()
+                return
             # not kept while waiting for the next one: a request's prompt and pictures can be large
             del message
             try:

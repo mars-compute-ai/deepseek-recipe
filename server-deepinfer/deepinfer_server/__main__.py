@@ -265,7 +265,8 @@ def main() -> None:
     listener = None
     if args.front_processes:
         # before the engine, which takes minutes to start: a port that is taken is known now
-        listener = socket.create_server((args.host, args.port), backlog=2048)
+        family = socket.AF_INET6 if ":" in args.host else socket.AF_INET
+        listener = socket.create_server((args.host, args.port), family=family, backlog=2048)
     if args.backend == "deepinfer":
         eos_token_id = json.loads((args.model_path / "config.json").read_text())["eos_token_id"]
         list_thinking_end_ids = tokenizer.encode("</think>")

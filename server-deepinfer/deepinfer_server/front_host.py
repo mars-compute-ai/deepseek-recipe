@@ -7,13 +7,16 @@ the ranks and the threads that hand requests to the preparation processes shared
 """
 
 import asyncio
+import contextlib
 import logging
 import multiprocessing
+import os
 import signal
 import socket
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from deepinfer_server.deepinfer_backend import BackendError
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.deepinfer_backend import NotPlaced
@@ -55,6 +58,8 @@ class _Front:
         self.process = process
         self.link: Link | None = None
         self.is_up = False
+        # its requests have been aborted: one more would stay for ever
+        self.is_gone = False
         self.start_time = time.monotonic()
         # the tasks its `Ask`s run in, on the host's event loop
         self.map_tasks: dict[int, asyncio.Task] = {}
@@ -68,11 +73,12 @@ class FrontHost:
     """
 
     FACTS_SECONDS = 0.25
+    # how long the last messages of a front that ended may take to be read; they are in this machine's memory
+    READ_SECONDS = 30.0
     # a front that ends this soon after its start is replaced after a pause, doubled each time up to the longest
     SHORT_LIFE_SECONDS = 30.0
     FIRST_PAUSE_SECONDS = 1.0
     LONGEST_PAUSE_SECONDS = 30.0
-    MAP_TASKS = {"flush_cache", "decide", "wait"}
 
     def __init__(
         self,
@@ -109,12 +115,15 @@ class FrontHost:
         self._stopping: asyncio.Event | None = None
         self._stop_signal = signal.SIGTERM
         self._logger = logging.getLogger(LOGGER_NAME)
+        # a front's keeper waits in a thread for as long as the front lives; asyncio's own threads are fewer
+        self._executor = ThreadPoolExecutor(num_fronts, thread_name_prefix="front-keeper")
         backend.on_front_events = self._pass_on
 
     def run(self) -> None:
         """Serve until SIGTERM or SIGINT, then until the fronts have answered what they had, and end by that signal, as
         uvicorn does: the ranks never end by themselves, and a normal exit would wait for them."""
         asyncio.run(self._serve())
+        signal.signal(self._stop_signal, signal.SIG_DFL)
         signal.raise_signal(self._stop_signal)
 
     def num_up(self) -> int:
@@ -135,25 +144,38 @@ class FrontHost:
             await asyncio.gather(facts, return_exceptions=True)
 
     def _stop(self, number: signal.Signals) -> None:
-        """Have every front stop as uvicorn does: no new connection, then the answers under way to their end."""
+        """Have every front stop as uvicorn does: no new connection, then the answers under way to their end. A second
+        SIGINT ends those answers too."""
+        is_again = self._stopping.is_set()
         self._stop_signal = number
         self._stopping.set()
+        # the fronts close theirs; while one is open, connections are made and nobody accepts them
+        self._listener.close()
         with self._lock:
             list_fronts = list(self._map_fronts.values())
         for front in list_fronts:
-            if front.process.is_alive():
-                front.process.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                if front.process.is_alive():
+                    os.kill(front.process.pid, signal.SIGINT if is_again and number == signal.SIGINT else signal.SIGTERM)
 
     async def _keep_one(self, index: int) -> None:
         """Keep one front running until the service stops."""
         pause = self.FIRST_PAUSE_SECONDS
         while not self._stopping.is_set():
-            front = await asyncio.to_thread(self._start_front, index)
+            try:
+                front = await self._loop.run_in_executor(self._executor, self._start_front, index)
+            except Exception:
+                if self._stopping.is_set():
+                    return
+                # the system may have no process or descriptor to give just now; the other fronts go on
+                self._logger.exception("a front could not be started; trying again in %g s", pause)
+                pause = await self._pause(pause)
+                continue
             if self._stopping.is_set():
                 # stopped while it was being started, so `_stop` may have missed it
                 front.process.terminate()
-            await asyncio.to_thread(front.process.join)
-            num_aborted = self._drop(front)
+            await self._loop.run_in_executor(self._executor, front.process.join)
+            num_aborted = await self._loop.run_in_executor(self._executor, self._drop, front)
             if self._stopping.is_set():
                 return
             seconds = time.monotonic() - front.start_time
@@ -164,10 +186,15 @@ class FrontHost:
             if seconds >= self.SHORT_LIFE_SECONDS:
                 pause = self.FIRST_PAUSE_SECONDS
                 continue
-            try:
-                await asyncio.wait_for(self._stopping.wait(), pause)
-            except TimeoutError:
-                pause = min(pause * 2, self.LONGEST_PAUSE_SECONDS)
+            pause = await self._pause(pause)
+
+    async def _pause(self, seconds: float) -> float:
+        """Wait, or until the service stops; returns the next pause."""
+        try:
+            await asyncio.wait_for(self._stopping.wait(), seconds)
+        except TimeoutError:
+            pass
+        return min(seconds * 2, self.LONGEST_PAUSE_SECONDS)
 
     def _start_front(self, index: int) -> _Front:
         with self._lock:
@@ -191,6 +218,9 @@ class FrontHost:
         )
         try:
             process.start()
+        except BaseException:
+            connection.close()
+            raise
         finally:
             # only the front holds its end now, so its end of life reads as the end of the pipe
             front_connection.close()
@@ -202,12 +232,15 @@ class FrontHost:
 
     def _drop(self, front: _Front) -> int:
         """Forget a front that has ended and abort what it left on the ranks; returns how many requests."""
+        # what it sent before it ended is still in the pipe: a request placed after the clean-up would stay for ever
+        if not front.link.wait_read(self.READ_SECONDS):
+            self._logger.error("front %d: its last messages are still being read", front.serial)
+        front.is_gone = True
         with self._lock:
             self._map_fronts.pop(front.serial, None)
         self._counts[front.index] = ABSENT
         front.link.close()
-        for task in list(front.map_tasks.values()):
-            task.cancel()
+        self._loop.call_soon_threadsafe(self._end_all, front)
         return self._backend.close_sinks(lambda sink: isinstance(sink, _FrontSink) and sink.front is front)
 
     def _pass_on(self, serial: int, payload: bytes) -> None:
@@ -220,6 +253,8 @@ class FrontHost:
     def _receive(self, front: _Front, message: object) -> None:
         """Take a front's message, on its link's reading thread."""
         if isinstance(message, Open):
+            if front.is_gone:
+                return
             engine_request_id = message.submission.command.request_id
             sink = _FrontSink(front, engine_request_id)
             try:
@@ -247,6 +282,11 @@ class FrontHost:
         task = asyncio.ensure_future(self._answer(front, ask))
         front.map_tasks[ask.number] = task
         task.add_done_callback(lambda _: front.map_tasks.pop(ask.number, None))
+
+    @staticmethod
+    def _end_all(front: _Front) -> None:
+        for task in list(front.map_tasks.values()):
+            task.cancel()
 
     @staticmethod
     def _end(front: _Front, number: int) -> None:
@@ -289,7 +329,13 @@ class FrontHost:
         told = None
         set_told: set[int] = set()
         while True:
-            facts = self._facts()
+            try:
+                facts = self._facts()
+            except Exception:
+                # the fronts' `/health` depends on this task
+                self._logger.exception("the engine's state could not be read")
+                await asyncio.sleep(self.FACTS_SECONDS)
+                continue
             if facts != told:
                 told = facts
                 set_told = set()

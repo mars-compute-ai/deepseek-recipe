@@ -9,6 +9,7 @@ from multiprocessing.connection import Connection
 from deepinfer_server.deepinfer_backend import BackendError
 from deepinfer_server.deepinfer_backend import RequestStreams
 from deepinfer_server.deepinfer_backend import Submission
+from deepinfer_server.deepinfer_backend import on_loop
 from deepinfer_server.engine_rank import FrontRequestId
 from deepinfer_server.front_link import AnswerKept
 from deepinfer_server.front_link import Ask
@@ -97,7 +98,7 @@ class FrontBackend(RequestStreams):
         return await self.ask("flush_cache")
 
     async def ask(self, what: str, *arguments: object) -> object:
-        """Have the engine's process do something all fronts share (`FrontHost.MAP_TASKS`).
+        """Have the engine's process do something all fronts share (`FrontHost._answer`).
 
         Raises:
             BackendError, HoldConflict, HoldsFull: as the engine's process raised it
@@ -120,7 +121,7 @@ class FrontBackend(RequestStreams):
             raise self.MAP_ERRORS.get(name, BackendError)(text)
         return told.value
 
-    def _engine_request_id(self, request_id: str) -> str:
+    def _engine_name(self, request_id: str) -> str:
         return FrontRequestId.of(self._serial, request_id)
 
     def _open(self, submission: Submission, loop: asyncio.AbstractEventLoop, events: asyncio.Queue) -> None:
@@ -151,12 +152,12 @@ class FrontBackend(RequestStreams):
                     loop, events = stream
                     map_deliveries.setdefault(loop, []).append((events, event))
             for loop, list_deliveries in map_deliveries.items():
-                loop.call_soon_threadsafe(self._deliver, list_deliveries)
+                on_loop(loop, self._deliver, list_deliveries)
         elif isinstance(message, ForRequest):
             stream = self._map_streams.get(message.engine_request_id)
             if stream is not None:
                 loop, events = stream
-                loop.call_soon_threadsafe(events.put_nowait, message.event)
+                on_loop(loop, events.put_nowait, message.event)
         elif isinstance(message, EngineFacts):
             self._facts = message
             self._is_told.set()
@@ -164,7 +165,7 @@ class FrontBackend(RequestStreams):
             asked = self._map_asked.get(message.number)
             if asked is not None:
                 loop, future = asked
-                loop.call_soon_threadsafe(self._answer, future, message)
+                on_loop(loop, self._answer, future, message)
 
     @staticmethod
     def _answer(future: asyncio.Future, told: Told) -> None:

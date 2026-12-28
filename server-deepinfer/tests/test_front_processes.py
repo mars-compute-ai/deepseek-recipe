@@ -220,10 +220,38 @@ def test_a_client_that_leaves_ends_its_request_on_the_ranks(several: Running, wo
     connection = http.client.HTTPConnection("127.0.0.1", several.port, timeout=30)
     connection.request("POST", MAP_PATHS["chat_completions"], chat(word, max_tokens=5000), {"x-request-id": f"req-leaves-{word}"})
     connection.getresponse().read1(100)
+    if word == "slow-answer":
+        # the headers leave during the prefill; the client is to leave during the answer
+        wait_for(several, "completion", "admit", f"req-leaves-{word}")
     connection.sock.close()
     connection.close()
     wait_for(several, "prompt", "abort", f"req-leaves-{word}")
     assert wait_for(several, "completion", "abort", f"req-leaves-{word}")["was_live"] is (word == "slow-answer")
+
+
+@pytest.mark.parametrize("name", ["one", "several"])
+def test_one_id_sent_twice_is_two_requests(name: str, request: pytest.FixtureRequest) -> None:
+    """A client may try again before its first try has ended: each gets its own answer, and both end on the ranks."""
+    running = request.getfixturevalue(name)
+    list_texts = [f"slow-answer number {index}" for index in range(8)]
+    list_expected = [without_ids(running.post("chat_completions", chat(text, max_tokens=12)).text) for text in list_texts]
+    with ThreadPoolExecutor(8) as executor:
+        list_answers = list(
+            executor.map(lambda text: running.post("chat_completions", chat(text, max_tokens=12), x_request_id="req-twice"), list_texts)
+        )
+    assert [without_ids(answer.text) for answer in list_answers] == list_expected
+    assert {answer.headers["x-request-id"] for answer in list_answers} == {"req-twice"}
+    before = {line["abort"] for line in running.ranks("completion") if "abort" in line}
+    list_connections = []
+    for text in list_texts:
+        connection = http.client.HTTPConnection("127.0.0.1", running.port, timeout=30)
+        connection.request("POST", MAP_PATHS["chat_completions"], chat(text, max_tokens=5000), {"x-request-id": "req-twice"})
+        connection.getresponse().read1(100)
+        list_connections.append(connection)
+    for connection in list_connections:
+        connection.sock.close()
+        connection.close()
+    wait_until(lambda: len({line["abort"] for line in running.ranks("completion") if "abort" in line} - before) == 8, 20)
 
 
 def decide(running: Running, hold_id: str, decision: str) -> httpx.Response:
@@ -374,8 +402,31 @@ def test_the_fronts_end_with_the_engines_process(fresh: Running) -> None:
         socket.create_connection(("127.0.0.1", fresh.port), timeout=2)
 
 
-def test_a_taken_port_is_refused_before_the_engine_starts(several: Running) -> None:
-    directory = Path(tempfile.mkdtemp(prefix="fronts-", dir="/tmp"))
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGINT])
+def test_a_stopping_service_refuses_connections_and_a_second_interrupt_ends_the_answers(fresh: Running, number: int) -> None:
+    with ThreadPoolExecutor(3) as executor:
+        list_answers = [executor.submit(fresh.post, "chat_completions", chat(f"slow-answer {index}", max_tokens=5000)) for index in range(3)]
+        wait_until(lambda: sum("admit" in line for line in fresh.ranks("completion")) == 3)
+        fresh.process.send_signal(number)
+
+        def is_refused() -> bool:
+            try:
+                socket.create_connection(("127.0.0.1", fresh.port), timeout=2).close()
+            except ConnectionRefusedError:
+                return True
+            return False
+
+        wait_until(is_refused, 5)
+        assert fresh.process.poll() is None and not any(answer.done() for answer in list_answers)
+        fresh.process.send_signal(signal.SIGINT)
+        assert fresh.process.wait(15) == -signal.SIGINT
+        for answer in list_answers:
+            with pytest.raises(httpx.TransportError):
+                answer.result()
+
+
+def test_a_taken_port_is_refused_before_the_engine_starts(several: Running, tmp_path: Path) -> None:
+    directory = tmp_path
     (directory / "config.json").write_text('{"eos_token_id": 1}')
     done = subprocess.run(
         [

@@ -1,7 +1,6 @@
 """uvicorn on a listening socket several front processes share, which leaves a connection to a front that has fewer."""
 
 import asyncio
-import errno
 import logging
 import socket
 from collections.abc import MutableSequence
@@ -25,9 +24,8 @@ class SharedServer(uvicorn.Server):
     WAIT_SECONDS_MOST = 0.02
     # what an event loop may take to notice a connection that ended
     COUNT_SECONDS = 0.05
-    # after the system has refused a socket for want of descriptors or memory, as asyncio waits
+    # how long the listener is left alone after the system refused a connection, as asyncio does
     REFUSED_SECONDS = 1.0
-    SET_REFUSALS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}
 
     def __init__(self, config: uvicorn.Config, counts: MutableSequence[int], index: int) -> None:
         """
@@ -98,8 +96,7 @@ class SharedServer(uvicorn.Server):
             # another front took it, or its client is gone
             return True
         except OSError as error:
-            if error.errno not in self.SET_REFUSALS:
-                raise
+            # no descriptors or memory left, or an error of the network that Linux reports here: it may pass
             logging.getLogger(LOGGER_NAME).error("no connection can be accepted: %s", error)
             self._loop.remove_reader(self._listener)
             self._timer = self._loop.call_later(self.REFUSED_SECONDS, self._waited)

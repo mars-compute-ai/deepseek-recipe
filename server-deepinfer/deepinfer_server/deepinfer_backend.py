@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import itertools
 import json
 import logging
 import random
@@ -178,6 +179,15 @@ class RequestSink:
         raise NotImplementedError
 
 
+def on_loop(loop: asyncio.AbstractEventLoop, callback: Callable, *arguments: object) -> None:
+    """Call back on an event loop from another thread; a loop that is closed has nobody left who waits."""
+    try:
+        loop.call_soon_threadsafe(callback, *arguments)
+    except RuntimeError:
+        if not loop.is_closed():
+            raise
+
+
 class LoopSink(RequestSink):
     """The queue of a stream that runs on an event loop of this process."""
 
@@ -186,7 +196,7 @@ class LoopSink(RequestSink):
         self.events = events
 
     def put(self, event: object) -> None:
-        self.loop.call_soon_threadsafe(self.events.put_nowait, event)
+        on_loop(self.loop, self.events.put_nowait, event)
 
 
 @dataclass
@@ -244,6 +254,9 @@ class RequestStreams(InferenceBackend):
         self._eos_token_id = eos_token_id
         self._list_thinking_end_ids = list_thinking_end_ids
         self._is_pd = is_pd
+        # the requests under way, by the engine's name for them; each half keeps what it needs of one
+        self._map_streams: dict[str, object] = {}
+        self._repeats = itertools.count(2)
 
     async def generate(self, request: GenerationRequest) -> AsyncIterator[InferenceChunk]:
         """Run one request on the least loaded rank and stream its tokens.
@@ -535,7 +548,15 @@ class RequestStreams(InferenceBackend):
         return PrefixKeys.after([], request.list_token_ids, block_tokens)
 
     def _engine_request_id(self, request_id: str) -> str:
-        """The name the engine knows the request by."""
+        """The name the engine knows the request by: the service's id, unless a request under way has it already. A client
+        may send one id twice, as it does when it tries again before the first try has ended."""
+        engine_request_id = self._engine_name(request_id)
+        while engine_request_id in self._map_streams:
+            engine_request_id = self._engine_name(f"{request_id}-{next(self._repeats)}")
+        return engine_request_id
+
+    def _engine_name(self, request_id: str) -> str:
+        """A request id as the engine is to see it."""
         return request_id
 
     def _open(self, submission: Submission, loop: asyncio.AbstractEventLoop, events: asyncio.Queue) -> None:
@@ -1129,43 +1150,51 @@ class DeepInferBackend(RequestStreams):
             except (EOFError, OSError):
                 # the queue was closed: the interpreter is exiting
                 return
-            if isinstance(message, FlushEvent):
-                with self._lock:
-                    list_waiters = self._list_flush_waiters
-                    self._list_flush_waiters = []
-                for loop, future in list_waiters:
-                    loop.call_soon_threadsafe(future.set_result, message)
-                continue
-            if isinstance(message, RankStatus):
-                if message.state == EngineRank.STATE_READY:
-                    # what the rank serves first, then the rank: a request that sees the last rank ready, which makes
-                    # the engine up, then also sees whether images are served, rather than a moment of 400s
-                    if self._min_top_logprobs is None or message.max_top_logprobs < self._min_top_logprobs:
-                        self._min_top_logprobs = message.max_top_logprobs
-                    if message.pd_role == EngineRank.ROLE_COMPLETION:
-                        self._is_completion_taking_images = (
-                            self._is_completion_taking_images is not False and message.accepts_image_tokens
-                        )
-                    self._set_ready_ranks.add((message.pd_role, message.dp_rank))
-                else:
-                    self._fail_in_flight(f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}")
-                if len(self._set_ready_ranks) == self._num_ranks:
-                    self._ranks_ready.set()
-                continue
-            if isinstance(message, FrontEvents):
-                for serial, payload in message.map_payloads.items():
-                    self.on_front_events(serial, payload)
-                continue
-            # one lock and one wake-up per event loop for the whole message, not one per token: at a few hundred
-            # streams the per-token call_soon_threadsafe kept the service's event loop saturated
-            map_deliveries: dict[asyncio.AbstractEventLoop, list[tuple[asyncio.Queue, object]]] = {}
+            try:
+                self._take(message)
+            except Exception:
+                # every answer comes through this thread: one message it cannot hand over must not end it
+                logging.getLogger(self.LOGGER_NAME).exception("a message of a rank could not be handed over")
+
+    def _take(self, message: object) -> None:
+        """Hand one message of a rank to whom it is for."""
+        if isinstance(message, FlushEvent):
             with self._lock:
-                for event in message:
-                    placed = self._map_streams.get(event.request_id)
-                    if placed is not None and isinstance(placed.sink, LoopSink):
-                        map_deliveries.setdefault(placed.sink.loop, []).append((placed.sink.events, event))
-            for loop, list_deliveries in map_deliveries.items():
-                loop.call_soon_threadsafe(self._deliver, list_deliveries)
+                list_waiters = self._list_flush_waiters
+                self._list_flush_waiters = []
+            for loop, future in list_waiters:
+                on_loop(loop, future.set_result, message)
+            return
+        if isinstance(message, RankStatus):
+            if message.state == EngineRank.STATE_READY:
+                # what the rank serves first, then the rank: a request that sees the last rank ready, which makes
+                # the engine up, then also sees whether images are served, rather than a moment of 400s
+                if self._min_top_logprobs is None or message.max_top_logprobs < self._min_top_logprobs:
+                    self._min_top_logprobs = message.max_top_logprobs
+                if message.pd_role == EngineRank.ROLE_COMPLETION:
+                    self._is_completion_taking_images = (
+                        self._is_completion_taking_images is not False and message.accepts_image_tokens
+                    )
+                self._set_ready_ranks.add((message.pd_role, message.dp_rank))
+            else:
+                self._fail_in_flight(f"{message.pd_role} rank {message.dp_rank} failed:\n{message.detail}")
+            if len(self._set_ready_ranks) == self._num_ranks:
+                self._ranks_ready.set()
+            return
+        if isinstance(message, FrontEvents):
+            for serial, payload in message.map_payloads.items():
+                self.on_front_events(serial, payload)
+            return
+        # one lock and one wake-up per event loop for the whole message, not one per token: at a few hundred
+        # streams the per-token call_soon_threadsafe kept the service's event loop saturated
+        map_deliveries: dict[asyncio.AbstractEventLoop, list[tuple[asyncio.Queue, object]]] = {}
+        with self._lock:
+            for event in message:
+                placed = self._map_streams.get(event.request_id)
+                if placed is not None and isinstance(placed.sink, LoopSink):
+                    map_deliveries.setdefault(placed.sink.loop, []).append((placed.sink.events, event))
+        for loop, list_deliveries in map_deliveries.items():
+            on_loop(loop, self._deliver, list_deliveries)
 
     def _fail_in_flight(self, failure: str) -> None:
         """Record the first rank failure and end every request and flush still waiting.
@@ -1198,7 +1227,7 @@ class DeepInferBackend(RequestStreams):
                 )
             )
         for loop, future in list_waiters:
-            loop.call_soon_threadsafe(future.set_result, FlushEvent(num_removed=-1, detail=failure))
+            on_loop(loop, future.set_result, FlushEvent(num_removed=-1, detail=failure))
 
     def _watch_processes(self) -> None:
         """Report a rank process that ended without a RankStatus (killed by a signal, the OOM killer, a crash in
