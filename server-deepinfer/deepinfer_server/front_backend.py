@@ -55,6 +55,7 @@ class FrontBackend(RequestStreams):
         self._map_streams: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
         self._map_asked: dict[int, tuple[asyncio.AbstractEventLoop, asyncio.Future]] = {}
         self._numbers = itertools.count()
+        self._request_numbers = itertools.count()
         self._link = Link(connection, receive=self._receive, lost=lost, name="engine")
 
     def start(self, seconds: float) -> None:
@@ -121,8 +122,8 @@ class FrontBackend(RequestStreams):
             raise self.MAP_ERRORS.get(name, BackendError)(text)
         return told.value
 
-    def _engine_name(self, request_id: str) -> str:
-        return FrontRequestId.of(self._serial, request_id)
+    def _engine_request_id(self, request_id: str) -> str:
+        return FrontRequestId.of(self._serial, next(self._request_numbers), request_id)
 
     def _open(self, submission: Submission, loop: asyncio.AbstractEventLoop, events: asyncio.Queue) -> None:
         self._map_streams[submission.command.request_id] = (loop, events)

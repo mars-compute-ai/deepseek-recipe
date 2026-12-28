@@ -45,7 +45,7 @@ def open_and_end(settings: str, serial: int, index: int, connection, listener: s
     """A front that gives the engine requests; with "end" it is gone right after."""
     connection.send_bytes(pickle.dumps(Up()))
     for number in range(NUM_OPENS):
-        command = AddCommand(request_id=FrontRequestId.of(serial, f"r{number}"), list_token_ids=[5] * 4, map_sampling={})
+        command = AddCommand(request_id=FrontRequestId.of(serial, number, "r"), list_token_ids=[5] * 4, map_sampling={})
         connection.send_bytes(pickle.dumps(Open(Submission(command, 3000, []))))
     if settings == "stay" or serial > 2:
         try:

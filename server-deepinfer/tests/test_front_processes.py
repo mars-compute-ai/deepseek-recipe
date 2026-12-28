@@ -254,6 +254,18 @@ def test_one_id_sent_twice_is_two_requests(name: str, request: pytest.FixtureReq
     wait_until(lambda: len({line["abort"] for line in running.ranks("completion") if "abort" in line} - before) == 8, 20)
 
 
+def test_an_id_that_was_aborted_can_be_sent_again(several: Running) -> None:
+    """The stand-in rank drops whatever comes under an id it was told to abort, as an engine may."""
+    for _ in range(2 * NUM_FRONTS):
+        connection = http.client.HTTPConnection("127.0.0.1", several.port, timeout=30)
+        connection.request("POST", MAP_PATHS["chat_completions"], chat("never-answer", max_tokens=5000), {"x-request-id": "req-again"})
+        connection.getresponse().read1(100)
+        connection.sock.close()
+        connection.close()
+        wait_for(several, "completion", "abort", "req-again")
+        assert several.post("chat_completions", chat("again"), x_request_id="req-again").text.endswith("data: [DONE]\n\n")
+
+
 def decide(running: Running, hold_id: str, decision: str) -> httpx.Response:
     return httpx.post(f"{running.url}/v1/holds/{hold_id}", json={"decision": decision}, headers={"authorization": f"Bearer {HOLD_KEY}"}, timeout=30)
 
@@ -347,12 +359,12 @@ def test_a_front_that_ends_takes_only_its_own_requests(fresh: Running) -> None:
     assert len(list_fronts) == NUM_FRONTS
     ended = list_fronts[0]
     serial = next(int(line.split("front ")[1].split(" ")[0]) for line in fresh.text().splitlines() if f"(process {ended}) is up after" in line)
-    set_lost = {line["add"].split("_", 1)[1] for line in fresh.ranks("prompt") if line.get("add", "").startswith(f"f{serial}_")}
+    set_lost = {line["add"].split("_", 2)[2] for line in fresh.ranks("prompt") if line.get("add", "").startswith(f"f{serial}_")}
     os.kill(ended, signal.SIGKILL)
     for thread in list_threads:
         thread.join()
     assert set_lost and {request_id for request_id, text in list_results if "[DONE]" not in text} == set_lost
-    set_aborted = {line["abort"].split("_", 1)[1] for line in fresh.ranks("completion") if "abort" in line}
+    set_aborted = {line["abort"].split("_", 2)[2] for line in fresh.ranks("completion") if "abort" in line}
     assert set_aborted == set_lost
     wait_until(lambda: len(fresh.fronts()) == NUM_FRONTS, START_SECONDS)
     assert fresh.post("chat_completions", chat("after")).text.endswith("data: [DONE]\n\n")
@@ -516,7 +528,7 @@ def test_a_rank_sorts_its_events_by_front() -> None:
 
 @pytest.mark.parametrize("request_id", ["req-1", "f2_x", "", "f", "_", "ƒ1_x", "a b"])
 def test_a_front_is_read_from_its_requests_ids(request_id: str) -> None:
-    assert FrontRequestId.serial(FrontRequestId.of(17, request_id)) == 17
+    assert FrontRequestId.serial(FrontRequestId.of(17, 3, request_id)) == 17
 
 
 @pytest.mark.parametrize("engine_request_id", ["warmup-0a", "f_x", "fx_1", "f1", "1_x", "", "g1_x"])

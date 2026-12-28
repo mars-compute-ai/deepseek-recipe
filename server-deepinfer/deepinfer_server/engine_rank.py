@@ -201,15 +201,23 @@ class FrontEvents:
 
 
 class FrontRequestId:
-    """The engine's name for a request a front process serves: `f<the front's serial number>_<the service's request id>`.
+    """The engine's name for a request a front process serves: `f<the front's serial number>_<a number>_<the service's
+    request id>`, which names no other request, ever: a client may send one id again, and a rank may remember an id it
+    was told to abort.
 
     A rank reads from it whose event it holds. A completion rank gets no command for a request, only its id with the KV,
     so nothing else could tell it. Only letters, digits, `_` and what the service's id has.
     """
 
     @staticmethod
-    def of(serial: int, request_id: str) -> str:
-        return f"f{serial}_{request_id}"
+    def of(serial: int, number: int, request_id: str) -> str:
+        """
+        Args:
+            serial: the front's serial number, which no other front of the service has had
+            number: the request's number in its front
+            request_id: the service's request id
+        """
+        return f"f{serial}_{number}_{request_id}"
 
     @staticmethod
     def serial(engine_request_id: str) -> int | None:

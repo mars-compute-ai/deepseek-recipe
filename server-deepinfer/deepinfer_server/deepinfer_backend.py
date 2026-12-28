@@ -550,14 +550,10 @@ class RequestStreams(InferenceBackend):
     def _engine_request_id(self, request_id: str) -> str:
         """The name the engine knows the request by: the service's id, unless a request under way has it already. A client
         may send one id twice, as it does when it tries again before the first try has ended."""
-        engine_request_id = self._engine_name(request_id)
+        engine_request_id = request_id
         while engine_request_id in self._map_streams:
-            engine_request_id = self._engine_name(f"{request_id}-{next(self._repeats)}")
+            engine_request_id = f"{request_id}-{next(self._repeats)}"
         return engine_request_id
-
-    def _engine_name(self, request_id: str) -> str:
-        """A request id as the engine is to see it."""
-        return request_id
 
     def _open(self, submission: Submission, loop: asyncio.AbstractEventLoop, events: asyncio.Queue) -> None:
         """Give a request to the engine. Its queue then gets a `Placement` or `NotPlaced`, and the engine's events.
