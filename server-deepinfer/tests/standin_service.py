@@ -25,6 +25,7 @@ from deepinfer_server.engine_rank import Outgoing
 from deepinfer_server.engine_rank import PrefillEvent
 from deepinfer_server.engine_rank import RankStatus
 from deepinfer_server.engine_rank import TokenEvent
+from deepinfer_server.output_schema import OutputSchema
 
 STEP_SECONDS = 0.002
 SLOW_STEP_SECONDS = 0.05
@@ -92,7 +93,8 @@ def _prompt_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log) -> None:
 
 
 def _completion_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log, dp_rank: int, ready: RankStatus) -> None:
-    listener = Listener(_address(dp_rank))
+    # every prompt rank may connect at once
+    listener = Listener(_address(dp_rank), backlog=16)
     arrivals: queue.SimpleQueue = queue.SimpleQueue()
 
     def take(connection) -> None:
@@ -175,6 +177,8 @@ def rank_main(config, dp_rank, inbox, outbox) -> None:
 
 
 EngineRank.main = staticmethod(rank_main)
+# loaded by the first request that needs it: it takes seconds, in each front of each service a test starts
+OutputSchema.preload = staticmethod(lambda: None)
 
 if __name__ == "__main__":
     main()
