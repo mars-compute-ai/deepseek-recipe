@@ -1,8 +1,10 @@
 import os
+import pickle
 import queue
 import sys
 import threading
 import traceback
+from collections.abc import Sequence
 from dataclasses import dataclass
 from multiprocessing.queues import Queue
 
@@ -23,6 +25,7 @@ class RankConfig:
         device_offset: the first GPU of this instance
         master_port: the rendezvous port of this instance's ranks, None for DeepInfer's default
         pd_transport: the Mooncake transport P/D moves KV with: nvlink_intra, rdma or tcp
+        is_fronted: whether front processes serve the requests; a rank then sorts its events by front (`Outgoing`)
     """
 
     deepinfer_root: str
@@ -36,6 +39,7 @@ class RankConfig:
     device_offset: int = 0
     master_port: int | None = None
     pd_transport: str = "nvlink_intra"
+    is_fronted: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,7 +48,7 @@ class AddCommand:
 
     Attributes:
         request_id: the service's request id
-        list_token_ids: the encoded prompt
+        list_token_ids: the encoded prompt; as an array it crosses processes as bytes, not number by number
         map_sampling: keyword arguments of DeepInfer's SamplingParams
         decode_rank: on a prompt rank, the completion rank that decodes the request
         use_prefix_cache: False keeps the request out of the prefix cache, as warm-up requests are
@@ -55,7 +59,7 @@ class AddCommand:
     """
 
     request_id: str
-    list_token_ids: list[int]
+    list_token_ids: Sequence[int]
     map_sampling: dict
     decode_rank: int | None = None
     use_prefix_cache: bool = True
@@ -180,6 +184,63 @@ class RankStatus:
     pd_role: str = "off"
     max_top_logprobs: int = 0
     accepts_image_tokens: bool = False
+
+
+@dataclass(frozen=True)
+class FrontEvents:
+    """One step's events for the requests front processes serve, pickled for each front.
+
+    The service's process passes a front's bytes on unread: reading every token of every answer is what its interpreter
+    lock was busy with.
+
+    Attributes:
+        map_payloads: a front's serial number to its pickled list of events, in order
+    """
+
+    map_payloads: dict[int, bytes]
+
+
+class FrontRequestId:
+    """The engine's name for a request a front process serves: `f<the front's serial number>_<the service's request id>`.
+
+    A rank reads from it whose event it holds. A completion rank gets no command for a request, only its id with the KV,
+    so nothing else could tell it. Only letters, digits, `_` and what the service's id has.
+    """
+
+    @staticmethod
+    def of(serial: int, request_id: str) -> str:
+        return f"f{serial}_{request_id}"
+
+    @staticmethod
+    def serial(engine_request_id: str) -> int | None:
+        """The front's serial number, or None for a request the service's own process runs (the warm-up)."""
+        head, separator, _ = engine_request_id.partition("_")
+        return int(head[1:]) if separator and head[:1] == "f" and head[1:].isdecimal() else None
+
+
+class Outgoing:
+    """A rank's events on their way to the service."""
+
+    def __init__(self, outbox: Queue, is_fronted: bool) -> None:
+        self._outbox = outbox
+        self._is_fronted = is_fronted
+
+    def put(self, list_events: Sequence[object]) -> None:
+        """Send one step's events, each front's apart when front processes serve the requests."""
+        if not self._is_fronted:
+            self._outbox.put(list(list_events))
+            return
+        list_own = []
+        map_fronts: dict[int, list] = {}
+        for event in list_events:
+            serial = FrontRequestId.serial(event.request_id)
+            (list_own if serial is None else map_fronts.setdefault(serial, [])).append(event)
+        if list_own:
+            self._outbox.put(list_own)
+        if map_fronts:
+            self._outbox.put(
+                FrontEvents({serial: pickle.dumps(events, pickle.HIGHEST_PROTOCOL) for serial, events in map_fronts.items()})
+            )
 
 
 @dataclass(frozen=True)
@@ -387,6 +448,7 @@ class EngineRank:
         # the engine calls self.abort_request, so the instance attribute sees its own aborts as well as the rank's
         engine.abort_request = abort_request
         self._start_intake()
+        outgoing = Outgoing(self._outbox, self._config.is_fronted)
         cap = int(os.environ.get("DEEPINFER_PROMPT_WAITING_CAP", str(self.PROMPT_WAITING_CAP)))
         feeder = PromptFeeder(cap, self.PROMPT_ADD_TOKENS_PER_STEP) if is_prompt and self._intake is not None and cap > 0 else None
         # the step's event lists, cleared in place each step so add_one appends to the current ones
@@ -487,7 +549,7 @@ class EngineRank:
                 for command in feeder.take(num_waiting):
                     add_one(command)
             if list_prefill_events:
-                self._outbox.put(list(list_prefill_events))
+                outgoing.put(list_prefill_events)
             list_pointers = engine.step()
             for request_id in list_engine_aborted:
                 if request_id in set_live:
@@ -545,7 +607,7 @@ class EngineRank:
             set_live.difference_update(set_handed_off)
             set_logprobs.difference_update(set_handed_off)
             if list_events:
-                self._outbox.put(list(list_events))
+                outgoing.put(list_events)
 
     @staticmethod
     def _take_local_hit_tokens(engine: object, request_id: str) -> int:

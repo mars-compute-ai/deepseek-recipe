@@ -236,6 +236,8 @@ def plain_generation(generation) -> dict:
     map_fields = {field.name: getattr(generation, field.name) for field in dataclasses.fields(generation)}
     map_fields["inference_options"] = PlainOptions.of(generation.inference_options)
     map_fields["output_constraint"] = PlainConstraint.of(generation.output_constraint)
+    # a process sends the prompt back as an array
+    map_fields["list_token_ids"] = list(generation.list_token_ids)
     return map_fields
 
 
@@ -402,7 +404,7 @@ def test_images_come_back_whole(monkeypatch: pytest.MonkeyPatch) -> None:
     for image_here, image_there in zip(generation_here.list_images, generation_there.list_images, strict=True):
         assert (image_there.data, image_there.width, image_there.height) == (image_here.data, image_here.width, image_here.height)
     assert generation_there.prompt_tokens == generation_here.prompt_tokens
-    assert generation_there.list_token_ids == generation_here.list_token_ids
+    assert list(generation_there.list_token_ids) == list(generation_here.list_token_ids)
 
 
 def panic(_name: str):

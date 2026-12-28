@@ -1,6 +1,7 @@
 import argparse
 import json
 import os
+import socket
 import subprocess
 import logging
 from pathlib import Path
@@ -10,11 +11,18 @@ from deepinfer_server.backend import MockBackend
 from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.deepinfer_backend import WarmupConfig
 from deepinfer_server.engine_rank import RankConfig
+from deepinfer_server.front_host import FrontHost
+from deepinfer_server.front_link import LOGGER_NAME as FRONT_LOGGER_NAME
+from deepinfer_server.front_process import KEEP_ALIVE_SECONDS
+from deepinfer_server.front_process import FrontSettings
+from deepinfer_server.front_process import open_logs
+from deepinfer_server.front_process import serve_front
 from deepinfer_server.output_schema import OutputSchema
 from deepinfer_server.prefill_balance import PrefillBalancer
 from deepinfer_server.preparation import PreparationPool
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
+from deepinfer_server.uploads import read_in_large_pieces
 
 # DeepSeek-V4.1-Flash-1017's context window; the deepinfer backend serves --max-model-len of it
 MODEL_CONTEXT_WINDOW = 1048576
@@ -166,6 +174,17 @@ def main() -> None:
             f"(default {PREPARE_THREADS_DEFAULT}, or DEEPINFER_SERVER_PREPARE_THREADS)"
         ),
     )
+    parser.add_argument(
+        "--front-processes",
+        type=int,
+        default=int(os.environ.get("DEEPINFER_SERVER_FRONT_PROCESSES", "0")),
+        help=(
+            "with --backend deepinfer, take, prepare and answer the requests in this many processes that share the port, "
+            "each with an event loop and an interpreter lock of its own; this process then keeps the engine and chooses "
+            "the ranks; the --prepare-processes are divided among them, rounded up; 0 (the default) does it all in one "
+            "process; default from DEEPINFER_SERVER_FRONT_PROCESSES"
+        ),
+    )
     parser.add_argument("--skip-warmup", action="store_true", help="report ready as soon as the engine is up, without the warm-up")
     parser.add_argument("--mock-token-interval", type=float, default=0.0, help="seconds the mock waits before each token")
     parser.add_argument(
@@ -181,15 +200,11 @@ def main() -> None:
     args = parser.parse_args()
     if args.prepare_processes < 0 or args.prepare_threads < 1:
         parser.error("--prepare-processes must be at least 0 and --prepare-threads at least 1")
+    if args.front_processes < 0 or (args.front_processes and args.backend != "deepinfer"):
+        parser.error("--front-processes must be at least 0, and needs --backend deepinfer")
 
-    access_logger = logging.getLogger(Service.LOGGER_NAME)
-    access_logger.setLevel(logging.INFO)
-    access_logger.addHandler(logging.FileHandler(args.access_log))
-    access_logger.propagate = False
+    open_logs(args.access_log)
     engine_logger = logging.getLogger(DeepInferBackend.LOGGER_NAME)
-    engine_logger.setLevel(logging.INFO)
-    engine_logger.addHandler(logging.FileHandler(args.access_log.with_suffix(".engine.jsonl")))
-    engine_logger.propagate = False
 
     if args.context_limit is None:
         args.context_limit = args.max_model_len if args.backend == "deepinfer" else CONTEXT_LIMIT_DEFAULT
@@ -247,7 +262,13 @@ def main() -> None:
             "swa_replay": os.environ.get("DEEPINFER_MOONCAKE_PREFIX_CACHE") == "1" and os.environ.get("DEEPINFER_MOONCAKE_SWA_REPLAY") == "1",
         },
     )
+    listener = None
+    if args.front_processes:
+        # before the engine, which takes minutes to start: a port that is taken is known now
+        listener = socket.create_server((args.host, args.port), backlog=2048)
     if args.backend == "deepinfer":
+        eos_token_id = json.loads((args.model_path / "config.json").read_text())["eos_token_id"]
+        list_thinking_end_ids = tokenizer.encode("</think>")
         backend = DeepInferBackend(
             RankConfig(
                 deepinfer_root=str(args.deepinfer_root),
@@ -258,9 +279,10 @@ def main() -> None:
                 max_num_batched_tokens=args.max_num_batched_tokens,
                 gpu_memory_utilization=args.gpu_memory_utilization,
                 pd_transport=args.pd_transport,
+                is_fronted=bool(args.front_processes),
             ),
-            eos_token_id=json.loads((args.model_path / "config.json").read_text())["eos_token_id"],
-            list_thinking_end_ids=tokenizer.encode("</think>"),
+            eos_token_id=eos_token_id,
+            list_thinking_end_ids=list_thinking_end_ids,
             is_pd=args.pd,
             prompt_dp_size=args.prompt_dp_size,
             is_serving_images=args.serve_images,
@@ -273,6 +295,9 @@ def main() -> None:
                 decode_batch=args.warmup_decode_batch or args.max_num_seqs,
             ),
         )
+        if args.front_processes:
+            serve_with_fronts(args, config, backend, eos_token_id, list_thinking_end_ids, listener)
+            return
         backend.start()
     else:
         backend = MockBackend(
@@ -295,12 +320,48 @@ def main() -> None:
                 num_threads=args.prepare_threads,
             )
         )
+    read_in_large_pieces()
     uvicorn.run(
         service.build_app(),
         host=args.host,
         port=args.port,
-        timeout_keep_alive=75,
+        timeout_keep_alive=KEEP_ALIVE_SECONDS,
     )
+
+
+def serve_with_fronts(
+    args: argparse.Namespace,
+    config: ServiceConfig,
+    backend: DeepInferBackend,
+    eos_token_id: int,
+    list_thinking_end_ids: list[int],
+    listener: socket.socket,
+) -> None:
+    """Start the engine here and serve its requests from `--front-processes` processes, until interrupted."""
+    front_logger = logging.getLogger(FRONT_LOGGER_NAME)
+    front_logger.setLevel(logging.INFO)
+    front_logger.addHandler(logging.StreamHandler())
+    front_logger.propagate = False
+    host = FrontHost(
+        backend=backend,
+        listener=listener,
+        num_fronts=args.front_processes,
+        target=serve_front,
+        settings=FrontSettings(
+            config=config,
+            tokenizer_path=args.tokenizer,
+            access_log=args.access_log,
+            eos_token_id=eos_token_id,
+            list_thinking_end_ids=list_thinking_end_ids,
+            is_pd=args.pd,
+            num_fronts=args.front_processes,
+            prepare_processes=-(-args.prepare_processes // args.front_processes),
+            prepare_threads=args.prepare_threads,
+        ),
+        max_holds=Service.MAX_HOLDS,
+    )
+    backend.start()
+    host.run()
 
 
 if __name__ == "__main__":

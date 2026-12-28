@@ -215,15 +215,15 @@ class _HoldEntry:
     is_waited: bool = False
 
 
-class _HoldConflict(Exception):
+class HoldConflict(Exception):
     """The other decision for a hold id already decided."""
 
 
-class _HoldsFull(Exception):
+class HoldsFull(Exception):
     """No room for another held request or recorded decision."""
 
 
-class _Holds:
+class Holds:
     """Held requests and their admission decisions, by hold id, on the service's event loop.
 
     A held request waits for its id's decision after preparation; a decision that arrives first is kept until its
@@ -244,16 +244,20 @@ class _Holds:
         """Record `decision` for `hold_id`: "applied" when its request is waiting, else "recorded".
 
         Raises:
-            _HoldConflict: the id already has the other decision
-            _HoldsFull: the id is new and there is no room
+            HoldConflict: the id already has the other decision
+            HoldsFull: the id is new and there is no room
         """
         entry = self._entry(hold_id, now, lapse_seconds)
         if entry.decision.done():
             if entry.decision.result() != decision:
-                raise _HoldConflict(hold_id)
+                raise HoldConflict(hold_id)
         else:
             entry.decision.set_result(decision)
         return "applied" if entry.is_waited else "recorded"
+
+    async def decided(self, hold_id: str, decision: str, now: float, lapse_seconds: float) -> str:
+        """`decide`, as the service asks for it: with several fronts the holds are in another process (`FrontHolds`)."""
+        return self.decide(hold_id, decision, now, lapse_seconds)
 
     async def wait(
         self,
@@ -266,7 +270,7 @@ class _Holds:
         first), "in_use" (another request waits on the id) or "full" (no room for a new id)."""
         try:
             entry = self._entry(hold_id, now, seconds)
-        except _HoldsFull:
+        except HoldsFull:
             return "full"
         if entry.is_waited:
             return "in_use"
@@ -291,7 +295,7 @@ class _Holds:
         for lapsed in [key for key, value in self._map_entries.items() if not value.is_waited and value.expires_at <= now]:
             del self._map_entries[lapsed]
         if len(self._map_entries) >= self._max_entries:
-            raise _HoldsFull(hold_id)
+            raise HoldsFull(hold_id)
         entry = _HoldEntry(decision=asyncio.get_running_loop().create_future(), expires_at=now + lapse_seconds)
         self._map_entries[hold_id] = entry
         return entry
@@ -440,6 +444,7 @@ class Service:
     HEADER_HOLD_ID = "x-hold-id"
     RE_HOLD_ID = re.compile(r"[A-Za-z0-9_-]{16,64}")
     MAX_HOLDS = 1024
+    DIGEST_OFF_LOOP_BYTES = 256 * 1024
     # a gzip body decodes to at most this many bytes, as many as the gateway sends plain
     MAX_DECODED_BODY_BYTES = 32 * 1024 * 1024
     SET_IDENTITY_ENCODINGS = frozenset({"", "identity"})
@@ -528,11 +533,22 @@ class Service:
         config: ServiceConfig,
         backend: InferenceBackend,
         tokenizer: Tokenizer,
+        holds: "Holds | None" = None,
+        num_fronts: int = 0,
     ) -> None:
+        """
+        Args:
+            config: how the service answers
+            backend: the engine
+            tokenizer: the model's
+            holds: where held requests wait; the service's own by default, shared ones when it is one of several fronts
+            num_fronts: how many front processes the service is one of, for GET /info; 0 when it is the only process
+        """
         self._config = config
+        self._num_fronts = num_fronts
         self._backend = backend
         self._tokenizer = tokenizer
-        self._holds = _Holds(self.MAX_HOLDS)
+        self._holds = Holds(self.MAX_HOLDS) if holds is None else holds
         self._encoding = DeepseekV41Encoding().with_tokenizer(tokenizer)
         reasoning_content_behavior = self.MAP_REASONING_CONTENT_BEHAVIORS.get(config.reasoning_content_behavior)
         if reasoning_content_behavior is None:
@@ -669,7 +685,9 @@ class Service:
                 "backend": self._backend.describe(),
                 **self._config.map_info,
                 "warmup": self._backend.warmup_report(),
+                # with several fronts, those of the front that answers
                 "prepare_processes": self._preparation.report() if self._preparation is not None else None,
+                "front_processes": self._num_fronts,
             },
         )
 
@@ -739,7 +757,7 @@ class Service:
         map_log["body_seconds"] = round(body_time - start_time, 4)
         try:
             body = await self._decoded_body(request, body, map_log)
-            map_log["request_sha256"] = hashlib.sha256(body).hexdigest()
+            map_log["request_sha256"] = await self._digest(body)
             prepared = await run_in_threadpool(self._prepare, protocol, body, request_id)
         except ConversionError as error:
             self._finish_log(map_log, start_time, error.status_code, "rejected", None, str(error.body))
@@ -1509,7 +1527,9 @@ class Service:
         """
         usage = None
         state = "disconnected"
+        # only a Responses stream ends with what the tracker knows (`_failure_body`)
         tracker = _ResponsesTracker()
+        is_responses = prepared.protocol.name == "responses"
         try:
             item = first
             while item is not None:
@@ -1522,7 +1542,8 @@ class Service:
                 text = "".join(list_frames)
                 if text:
                     usage = self._extract_usage_of_frames(list_frames) or usage
-                    tracker.read(list_frames)
+                    if is_responses:
+                        tracker.read(list_frames)
                 if failure is not None:
                     error = self._generation_error(failure.error)
                     yield text + self._failure_body(prepared, error, tracker)
@@ -1693,6 +1714,12 @@ class Service:
         map_log["request_bytes"] = len(decoded)
         return decoded
 
+    async def _digest(self, body: bytes) -> str:
+        """The body's SHA-256; a large one is hashed off the event loop, where 20 MB take some 15 ms."""
+        if len(body) < self.DIGEST_OFF_LOOP_BYTES:
+            return hashlib.sha256(body).hexdigest()
+        return await run_in_threadpool(lambda: hashlib.sha256(body).hexdigest())
+
     def _gunzip(
         self,
         body: bytes,
@@ -1763,7 +1790,7 @@ class Service:
         except ValueError:
             document = None
         decision = document.get("decision") if isinstance(document, dict) else None
-        if not self.RE_HOLD_ID.fullmatch(hold_id) or decision not in _Holds.SET_DECISIONS:
+        if not self.RE_HOLD_ID.fullmatch(hold_id) or decision not in Holds.SET_DECISIONS:
             return self._error_response(
                 protocol,
                 ServiceError(
@@ -1773,13 +1800,13 @@ class Service:
                 ),
             )
         try:
-            status = self._holds.decide(hold_id, decision, time.monotonic(), self._config.hold_seconds)
-        except _HoldConflict:
+            status = await self._holds.decided(hold_id, decision, time.monotonic(), self._config.hold_seconds)
+        except HoldConflict:
             return self._error_response(
                 protocol,
                 ServiceError("the hold already has the other decision", self.STATUS_CONFLICT, "invalid_request_error"),
             )
-        except _HoldsFull:
+        except HoldsFull:
             return self._error_response(
                 protocol, ServiceError("too many requests are held", self.STATUS_UNAVAILABLE, "overloaded_error")
             )

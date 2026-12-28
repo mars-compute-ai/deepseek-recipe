@@ -9,6 +9,15 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Added
 
+- **Several processes can take and answer the requests.** With `--front-processes N` (or
+  `DEEPINFER_SERVER_FRONT_PROCESSES=N`) N processes share the port; each accepts, prepares and answers requests with an
+  event loop and an interpreter lock of its own. The process that is started keeps the engine and chooses each
+  request's ranks, and passes the ranks' tokens on without reading them. One process did all of it, and at about 100
+  requests in flight on the 8xB300 deployment its one core was the limit. Answers, errors, held requests, `/health`
+  and `/flush_cache` are the same whichever process answers, and all write to the same two logs. A front that ends takes only
+  the requests it had, which are aborted on the ranks, and is replaced; the engine goes on. The
+  `--prepare-processes` are divided among the fronts, rounded up. GET /info adds `front_processes`, and its
+  `prepare_processes` are those of the front that answers. The default stays 0, one process for everything.
 - **Requests can be prepared in processes of their own.** With `--prepare-processes N` (or
   `DEEPINFER_SERVER_PREPARE_PROCESSES=N`) reading a request, rendering and encoding its prompt and resolving its images
   run in N processes instead of the serving one, whose interpreter lock then stays with the answers being sent. On the
@@ -78,6 +87,12 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Changed
 
+- **Large bodies are read faster while the service is busy.** The service reads up to 1 MiB of a body in each turn of
+  its event loop, about 128 KiB before: a turn takes as long as sending what every answer has ready, so a body of 12 MB
+  took seconds. A body of 256 KiB or more is hashed for the access log off the event loop.
+- **A long prompt crosses to its rank as bytes.** With `--prepare-processes` it was made a list of numbers and pickled
+  again on the way, for 300,000 tokens some 15 ms under the interpreter lock; the keys of the prefix index are made in the
+  preparation process too.
 - **A prompt that shares a long start with an earlier one reuses that start**, as DeepSeek's API does. The image
   sets `DEEPINFER_MOONCAKE_SWA_REPLAY=1`, the hit rule of DeepSeek's deployment Q&A: when the sliding-window state at
   the longest stored length was not kept, the hit is one 128-token block shorter and that block's window is replayed.

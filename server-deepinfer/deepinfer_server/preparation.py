@@ -23,6 +23,7 @@ from deepseek_recipe import Tokenizer
 from deepinfer_server.backend import GenerationRequest
 from deepinfer_server.backend import InferenceBackend
 from deepinfer_server.output_schema import OutputSchema
+from deepinfer_server.prefill_balance import PrefixKeys
 from deepinfer_server.service import Service
 from deepinfer_server.service import ServiceConfig
 from deepinfer_server.service import ServiceError
@@ -79,6 +80,7 @@ class BackendFacts:
     serves_logprobs: bool
     serves_sampling_adjustments: bool
     serves_extended_sampling: bool
+    prefix_block_tokens: int | None
 
     @classmethod
     def of(cls, backend: InferenceBackend) -> "BackendFacts":
@@ -105,6 +107,9 @@ class FactsBackend(InferenceBackend):
 
     def serves_extended_sampling(self) -> bool:
         return self.facts.serves_extended_sampling
+
+    def prefix_block_tokens(self) -> int | None:
+        return self.facts.prefix_block_tokens
 
     def describe(self) -> str:
         return "preparation"
@@ -203,6 +208,10 @@ class _PreparationHandler:
         protocol = self._service.protocol_named(call.protocol_name)
         prepared, converted_body = self._service.prepare_here(protocol, body, call.request_id)
         generation = prepared.generation
+        block_tokens = call.facts.prefix_block_tokens
+        # as an array the prompt crosses to the service, and from there to the engine's rank, as bytes: a list of
+        # 300,000 ints would be made and pickled again on the way, each time under the interpreter lock
+        token_ids = array("i", generation.list_token_ids)
         reply = _Prepared(
             model=prepared.model,
             generation=dataclasses.replace(
@@ -211,11 +220,12 @@ class _PreparationHandler:
                 list_images=[],
                 inference_options=PlainOptions.of(generation.inference_options),
                 output_constraint=PlainConstraint.of(generation.output_constraint),
+                list_prompt_keys=None if block_tokens is None else PrefixKeys.after([], token_ids, block_tokens),
             ),
             list_image_sizes=[(image.width, image.height) for image in generation.list_images],
         )
         settings_body = self._service.settings_body(protocol, converted_body, prepared.conversation_request)
-        list_parts = [settings_body, array("i", generation.list_token_ids), *(image.data for image in generation.list_images)]
+        list_parts = [settings_body, token_ids, *(image.data for image in generation.list_images)]
         return reply, list_parts
 
 
@@ -296,7 +306,7 @@ class PreparationPool:
             settings_body=settings_body,
             generation=dataclasses.replace(
                 reply.generation,
-                list_token_ids=token_ids.tolist(),
+                list_token_ids=token_ids,
                 list_images=[
                     PlainImage(data, width, height)
                     for data, (width, height) in zip(list_image_data, reply.list_image_sizes, strict=True)

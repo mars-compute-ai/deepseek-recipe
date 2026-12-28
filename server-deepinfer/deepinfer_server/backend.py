@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from collections.abc import Sequence
 from dataclasses import dataclass
 from deepseek_recipe import ImageInfo
 from deepseek_recipe import InferenceChunk
@@ -16,7 +17,7 @@ class GenerationRequest:
 
     Attributes:
         request_id: the id the service logs and returns in `x-request-id`
-        list_token_ids: the prompt as the model reads it
+        list_token_ids: the prompt as the model reads it, a list or an array of ints
         list_images: the preprocessed images the prompt's placeholders refer to
         prompt_tokens: the prompt length counted for usage, image tokens included
         max_tokens: the output budget resolved against the context limit
@@ -33,10 +34,12 @@ class GenerationRequest:
             call (`forced_tools`) or the tools are strict (`output_schema`); it takes the place of any other constraint
         enforced_schema: what the engine can enforce of a JSON constraint's schema (`output_schema`), decoded under in
             its place; None when the constraint has no schema
+        list_prompt_keys: the keys of the prompt's full blocks (`prefill_balance.PrefixKeys`) when its preparation made
+            them, for a backend that names a block size (`prefix_block_tokens`); None otherwise
     """
 
     request_id: str
-    list_token_ids: list[int]
+    list_token_ids: Sequence[int]
     list_images: list[ImageInfo]
     prompt_tokens: int
     max_tokens: int
@@ -49,6 +52,7 @@ class GenerationRequest:
     ignore_eos: bool = False
     tool_call_grammar: str | None = None
     enforced_schema: str | None = None
+    list_prompt_keys: list[bytes] | None = None
 
     def resolve_output_constraint(self) -> OutputConstraint | None:
         """The constraint the backend decodes under: the conversion's, else the one the service adds."""
@@ -105,6 +109,11 @@ class InferenceBackend:
 
     def serves_extended_sampling(self) -> bool:
         return False
+
+    def prefix_block_tokens(self) -> int | None:
+        """The tokens of the blocks a prompt's keys are made of (`GenerationRequest.list_prompt_keys`), None when the
+        backend reads none."""
+        return None
 
     async def flush_cache(self) -> int:
         """Drop every cached prefix.
