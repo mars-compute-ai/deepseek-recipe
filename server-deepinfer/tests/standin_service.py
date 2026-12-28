@@ -68,8 +68,6 @@ def _prompt_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log) -> None:
             raw_outbox.put(FlushEvent(num_removed=NUM_REMOVED, detail=""))
         elif isinstance(command, AbortCommand):
             log.write(abort=command.request_id)
-            for client in map_clients.values():
-                client.send(("abort", command.request_id))
         elif isinstance(command, AddCommand):
             list_last = list(command.list_token_ids[-100:])
             log.write(
@@ -90,7 +88,7 @@ def _prompt_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log) -> None:
             rank = command.decode_rank
             if rank not in map_clients:
                 map_clients[rank] = Client(_address(rank))
-            map_clients[rank].send(("add", command.request_id, list_ids, len(command.list_token_ids), command.map_sampling, has(list_last, "slow-answer")))
+            map_clients[rank].send((command.request_id, list_ids, len(command.list_token_ids), command.map_sampling, has(list_last, "slow-answer")))
 
 
 def _completion_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log, dp_rank: int, ready: RankStatus) -> None:
@@ -111,6 +109,8 @@ def _completion_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log, dp_rank: in
     threading.Thread(target=accept, daemon=True).start()
     raw_outbox.put(ready)
     map_live: dict[str, dict] = {}
+    # aborted before they were handed over
+    set_aborted: set[str] = set()
     while True:
         time.sleep(STEP_SECONDS)
         while True:
@@ -119,14 +119,15 @@ def _completion_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log, dp_rank: in
             except queue.Empty:
                 break
             if isinstance(command, AbortCommand):
-                log.write(abort=command.request_id, was_live=map_live.pop(command.request_id, None) is not None)
+                was_live = map_live.pop(command.request_id, None) is not None
+                if not was_live:
+                    set_aborted.add(command.request_id)
+                log.write(abort=command.request_id, was_live=was_live)
         list_events = []
         while not arrivals.empty():
-            what, request_id, *rest = arrivals.get()
-            if what == "abort":
-                map_live.pop(request_id, None)
+            request_id, list_ids, prompt_len, map_sampling, is_slow = arrivals.get()
+            if request_id in set_aborted:
                 continue
-            list_ids, prompt_len, map_sampling, is_slow = rest
             budget = map_sampling["max_tokens"]
             map_live[request_id] = {
                 "ids": (list_ids * (budget // len(list_ids) + 1))[:budget] if is_slow else list_ids[:budget],

@@ -31,6 +31,7 @@ from deepinfer_server.front_link import PrefillEnded
 from deepinfer_server.front_link import PrefillKnown
 from deepinfer_server.front_link import Told
 from deepinfer_server.front_link import Up
+from deepinfer_server.front_server import ABSENT
 from deepinfer_server.service import Holds
 
 
@@ -48,8 +49,9 @@ class _FrontSink(RequestSink):
 class _Front:
     """One front process and what it has under way here."""
 
-    def __init__(self, serial: int, process: multiprocessing.Process) -> None:
+    def __init__(self, serial: int, index: int, process: multiprocessing.Process) -> None:
         self.serial = serial
+        self.index = index
         self.process = process
         self.link: Link | None = None
         self.is_up = False
@@ -86,7 +88,8 @@ class FrontHost:
             backend: the engine; its ranks sort their events by front (`RankConfig.is_fronted`)
             listener: the listening socket every front accepts connections from
             num_fronts: how many fronts to keep
-            target: a front's main function, called in its process with (settings, serial, connection, listener)
+            target: a front's main function, called in its process with (settings, serial, index, connection, listener,
+                counts); `front_process.serve_front`
             settings: what the function needs; picklable
             max_holds: as `Holds` takes it
         """
@@ -97,6 +100,8 @@ class FrontHost:
         self._settings = settings
         self._context = multiprocessing.get_context("spawn")
         self._lock = threading.Lock()
+        # the connections each front holds (`SharedServer`)
+        self._counts = self._context.RawArray("i", [ABSENT] * num_fronts)
         self._map_fronts: dict[int, _Front] = {}
         self._next_serial = 0
         self._holds = Holds(max_holds)
@@ -172,11 +177,11 @@ class FrontHost:
         # not a daemon: it has preparation processes of its own. It ends itself when this process is gone.
         process = self._context.Process(
             target=self._target,
-            args=(self._settings, serial, front_connection, self._listener),
+            args=(self._settings, serial, index, front_connection, self._listener, self._counts),
             name=f"front-{index}",
             daemon=False,
         )
-        front = _Front(serial, process)
+        front = _Front(serial, index, process)
         front.link = Link(
             connection,
             receive=lambda message: self._receive(front, message),
@@ -199,6 +204,7 @@ class FrontHost:
         """Forget a front that has ended and abort what it left on the ranks; returns how many requests."""
         with self._lock:
             self._map_fronts.pop(front.serial, None)
+        self._counts[front.index] = ABSENT
         front.link.close()
         for task in list(front.map_tasks.values()):
             task.cancel()

@@ -3,6 +3,7 @@
 import logging
 import os
 import socket
+from collections.abc import MutableSequence
 from dataclasses import dataclass
 from multiprocessing.connection import Connection
 from pathlib import Path
@@ -12,6 +13,7 @@ from deepinfer_server.deepinfer_backend import DeepInferBackend
 from deepinfer_server.front_backend import FrontBackend
 from deepinfer_server.front_backend import FrontHolds
 from deepinfer_server.front_link import LOGGER_NAME
+from deepinfer_server.front_server import SharedServer
 from deepinfer_server.output_schema import OutputSchema
 from deepinfer_server.preparation import PreparationPool
 from deepinfer_server.service import Service
@@ -58,32 +60,35 @@ def open_logs(access_log: Path) -> None:
         logger.propagate = False
 
 
-class _Server(uvicorn.Server):
-    """uvicorn on a socket it shares with the other fronts."""
+class _Server(SharedServer):
+    """The front's server, which tells the engine's process when it answers."""
 
-    # what the kernel keeps for all fronts while none is free to accept
-    WAITING_CONNECTIONS = 2048
-
-    def __init__(self, config: uvicorn.Config, backend: FrontBackend) -> None:
-        super().__init__(config)
+    def __init__(self, config: uvicorn.Config, counts: MutableSequence[int], index: int, backend: FrontBackend) -> None:
+        super().__init__(config, counts, index)
         self._backend = backend
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
-        await super().startup(sockets=sockets)
-        for listener in sockets or []:
-            # asyncio set the kernel's queue to the few connections a front accepts in one turn
-            listener.listen(self.WAITING_CONNECTIONS)
+        await super().startup(sockets)
         self._backend.say_up()
 
 
-def serve_front(settings: FrontSettings, serial: int, connection: Connection, listener: socket.socket) -> None:
+def serve_front(
+    settings: FrontSettings,
+    serial: int,
+    index: int,
+    connection: Connection,
+    listener: socket.socket,
+    counts: MutableSequence[int],
+) -> None:
     """A front process's main function.
 
     Args:
         settings: what to serve
         serial: this front's number, which no other front of the service has had
+        index: this front's place among those that run, taken over from one that ended
         connection: the pipe to the engine's process
         listener: the listening socket all fronts share
+        counts: the connections each front holds, in memory all fronts share
     """
     open_logs(settings.access_log)
     front_logger = logging.getLogger(LOGGER_NAME)
@@ -127,8 +132,5 @@ def serve_front(settings: FrontSettings, serial: int, connection: Connection, li
     config = uvicorn.Config(
         service.build_app(),
         timeout_keep_alive=KEEP_ALIVE_SECONDS,
-        # accept one connection a turn: asyncio would accept every waiting one at once, so a burst would all go to the
-        # front that wakes first; a busy front, whose turns are long, now takes fewer
-        backlog=1,
     )
-    _Server(config, backend).run(sockets=[listener])
+    _Server(config, counts, index, backend).run(sockets=[listener])

@@ -267,6 +267,33 @@ def test_flush_cache_is_answered_by_every_front(several: Running) -> None:
     assert list_answers == [{"status": "ok", "removed": 7}] * 24
 
 
+def front_of(running: Running, connection: http.client.HTTPConnection, request_id: str) -> str:
+    """The front that answers on a connection, which stays open."""
+    connection.request("POST", MAP_PATHS["chat_completions"], chat("who", max_tokens=1), {"x-request-id": request_id})
+    assert connection.getresponse().read().endswith(b"data: [DONE]\n\n")
+    return wait_for(running, "prompt", "add", f"_{request_id}")["add"].split("_")[0]
+
+
+def test_connections_that_stay_open_are_shared_evenly(fresh: Running) -> None:
+    list_connections = [http.client.HTTPConnection("127.0.0.1", fresh.port, timeout=30) for _ in range(30)]
+    count = collections.Counter(front_of(fresh, connection, f"req-even-{index}") for index, connection in enumerate(list_connections))
+    assert len(count) == NUM_FRONTS and max(count.values()) - min(count.values()) <= 4, count
+    for connection in list_connections:
+        connection.close()
+
+
+def test_a_front_that_hangs_holds_no_connection_up(fresh: Running) -> None:
+    hung = fresh.fronts()[0]
+    os.kill(hung, signal.SIGSTOP)
+    try:
+        start_time = time.monotonic()
+        for index in range(20):
+            assert httpx.get(f"{fresh.url}/health", timeout=5).status_code == 200
+        assert time.monotonic() - start_time < 5
+    finally:
+        os.kill(hung, signal.SIGCONT)
+
+
 def test_a_front_that_ends_takes_only_its_own_requests(fresh: Running) -> None:
     list_results: list[tuple[str, str]] = []
 
