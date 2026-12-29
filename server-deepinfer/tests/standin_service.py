@@ -28,6 +28,8 @@ from deepinfer_server.engine_rank import TokenEvent
 from deepinfer_server.output_schema import OutputSchema
 
 STEP_SECONDS = 0.002
+# a prompt rank says what it had cached, computes the rest, and only then hands the request over
+PREFILL_SECONDS = 0.05
 SLOW_STEP_SECONDS = 0.05
 NUM_REMOVED = 7
 LOGPROB = -0.25
@@ -57,7 +59,18 @@ def _address(dp_rank: int) -> str:
 def _prompt_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log) -> None:
     tokenizer = Tokenizer.from_file(str(TOKENIZER_DEFAULT))
     map_words = {word: tokenizer.encode(word) for word in BEHAVIOURS}
-    map_clients = {}
+    prefilled: queue.SimpleQueue = queue.SimpleQueue()
+
+    def hand_over() -> None:
+        map_clients = {}
+        while True:
+            due_time, rank, handover = prefilled.get()
+            time.sleep(max(0.0, due_time - time.monotonic()))
+            if rank not in map_clients:
+                map_clients[rank] = Client(_address(rank))
+            map_clients[rank].send(handover)
+
+    threading.Thread(target=hand_over, daemon=True).start()
 
     def has(list_token_ids: list[int], word: str) -> bool:
         list_word = map_words[word]
@@ -86,10 +99,8 @@ def _prompt_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log) -> None:
                         TokenEvent(command.request_id, list_ids[0], False, "", 0, LOGPROB, [(list_ids[0], LOGPROB)], is_handed_off=True)
                     ]
                 )
-            rank = command.decode_rank
-            if rank not in map_clients:
-                map_clients[rank] = Client(_address(rank))
-            map_clients[rank].send((command.request_id, list_ids, len(command.list_token_ids), command.map_sampling, has(list_last, "slow-answer")))
+            handover = (command.request_id, list_ids, len(command.list_token_ids), command.map_sampling, has(list_last, "slow-answer"))
+            prefilled.put((time.monotonic() + PREFILL_SECONDS, command.decode_rank, handover))
 
 
 def _completion_rank(outbox: Outgoing, raw_outbox, inbox, log: _Log, dp_rank: int, ready: RankStatus) -> None:

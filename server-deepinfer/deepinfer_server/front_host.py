@@ -75,10 +75,11 @@ class FrontHost:
     FACTS_SECONDS = 0.25
     # how long the last messages of a front that ended may take to be read; they are in this machine's memory
     READ_SECONDS = 30.0
-    # a front that ends this soon after its start is replaced after a pause, doubled each time up to the longest
+    # a front that ends this soon after its start is replaced after a pause, doubled each time up to the longest, which is
+    # short: all fronts may be in theirs at once, and nobody answers then
     SHORT_LIFE_SECONDS = 30.0
-    FIRST_PAUSE_SECONDS = 1.0
-    LONGEST_PAUSE_SECONDS = 30.0
+    FIRST_PAUSE_SECONDS = 0.5
+    LONGEST_PAUSE_SECONDS = 4.0
 
     def __init__(
         self,
