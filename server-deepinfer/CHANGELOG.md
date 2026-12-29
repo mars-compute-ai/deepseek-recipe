@@ -161,6 +161,8 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Fixed
 
+- **One `x-request-id` sent twice at once is two requests.** Each gets its own answer; the engine knew both by the one
+  name before, and mixed them up.
 - **`deepseek-v4.1-flash` takes the extended Chat sampling controls too** (`top_k`, `min_p`, `logit_bias`,
   `repetition_penalty`, `reasoning_budget_tokens`, `custom_params.thinking_budget`), as the server running under that
   name already does from an edit that was not in the repository. Before, only `deepseek-v4.1-flash-1214` did.
