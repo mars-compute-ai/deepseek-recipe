@@ -13,7 +13,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 from deepinfer_server.service import Service
-from deepinfer_server.service import _Holds
+from deepinfer_server.service import Holds
 from deepinfer_server.service import ServiceConfig
 from test_guards import CONTEXT_LIMIT
 from test_guards import MAP_PATHS
@@ -237,7 +237,7 @@ def test_a_second_request_on_a_waiting_hold_id_is_a_409(generations: list[str]) 
 
 def test_a_client_that_leaves_while_held_frees_its_hold() -> None:
     async def scenario() -> tuple[str, bool]:
-        holds = _Holds(4)
+        holds = Holds(4)
         gone = asyncio.Event()
         waiting = asyncio.ensure_future(holds.wait(HOLD_ID, time.monotonic(), 5.0, gone.wait))
         await asyncio.sleep(0)
@@ -253,7 +253,7 @@ def test_a_client_that_leaves_while_held_frees_its_hold() -> None:
 
 def test_a_decision_after_its_request_left_is_only_recorded() -> None:
     async def scenario() -> str:
-        holds = _Holds(4)
+        holds = Holds(4)
         outcome = await holds.wait(HOLD_ID, time.monotonic(), 0.05, asyncio.Event().wait)
         assert outcome == "expired"
         return holds.decide(HOLD_ID, "go", time.monotonic(), 0.05)

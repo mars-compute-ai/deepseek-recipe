@@ -23,6 +23,42 @@ class PrefixHit:
     list_keys: list[bytes]
 
 
+class PrefixKeys:
+    """The keys a sequence's blocks are remembered by: each the hash of everything up to the block's end."""
+
+    DIGEST_BYTES = 16
+
+    @staticmethod
+    def after(list_known_keys: Sequence[bytes], list_tail_ids: Sequence[int], block_tokens: int) -> list[bytes]:
+        """The keys of a sequence whose leading full blocks are already hashed, hashing only the tokens after them.
+
+        A prompt's keys hashed when it arrived serve again when its answer is recorded, so the long prompt of an
+        agent turn is converted and hashed once.
+
+        Args:
+            list_known_keys: the keys of the sequence's leading full blocks
+            list_tail_ids: the sequence's tokens after those blocks
+            block_tokens: the tokens of a block
+
+        Returns:
+            the known keys, then one key per full block of the tail
+        """
+        list_keys = list(list_known_keys)
+        num_blocks = len(list_tail_ids) // block_tokens
+        if num_blocks == 0:
+            return list_keys
+        # int32 bytes, as the keys have always been hashed; array converts a list faster than numpy, and an array at once
+        data = memoryview(array.array("i", list_tail_ids[: num_blocks * block_tokens])).cast("B")
+        block_bytes = block_tokens * 4
+        key = list_keys[-1] if list_keys else b""
+        for block_index in range(num_blocks):
+            hasher = hashlib.blake2b(key, digest_size=PrefixKeys.DIGEST_BYTES)
+            hasher.update(data[block_index * block_bytes : (block_index + 1) * block_bytes])
+            key = hasher.digest()
+            list_keys.append(key)
+        return list_keys
+
+
 class PrefixIndex:
     """The leading prompt tokens a new request likely finds in the shared prefix cache, and the prompt rank that
     prefilled them.
@@ -37,7 +73,6 @@ class PrefixIndex:
 
     BLOCK_TOKENS_DEFAULT = 1024
     MAX_BLOCKS_DEFAULT = 262144
-    DIGEST_BYTES = 16
 
     def __init__(
         self,
@@ -63,7 +98,10 @@ class PrefixIndex:
         Returns:
             the hit, with the keys to record the prompt by once its rank is chosen
         """
-        list_keys = self.keys(list_token_ids)
+        return self.look_up_keys(self.keys(list_token_ids))
+
+    def look_up_keys(self, list_keys: list[bytes]) -> PrefixHit:
+        """`look_up` for a prompt whose block keys are known."""
         num_hit_blocks = 0
         rank = None
         num_rank_blocks = 0
@@ -109,32 +147,8 @@ class PrefixIndex:
         return self.keys_after([], list_token_ids)
 
     def keys_after(self, list_known_keys: Sequence[bytes], list_tail_ids: Sequence[int]) -> list[bytes]:
-        """The keys of a sequence whose leading full blocks are already hashed, hashing only the tokens after them.
-
-        A prompt's keys hashed when it arrived serve again when its answer is recorded, so the long prompt of an
-        agent turn is converted and hashed once, on the event loop every stream shares.
-
-        Args:
-            list_known_keys: the keys of the sequence's leading full blocks
-            list_tail_ids: the sequence's tokens after those blocks
-
-        Returns:
-            the known keys, then one key per full block of the tail
-        """
-        list_keys = list(list_known_keys)
-        num_blocks = len(list_tail_ids) // self._block_tokens
-        if num_blocks == 0:
-            return list_keys
-        # int32 bytes, as the keys have always been hashed; array converts a list faster than numpy
-        data = array.array("i", list_tail_ids[: num_blocks * self._block_tokens]).tobytes()
-        block_bytes = self._block_tokens * 4
-        key = list_keys[-1] if list_keys else b""
-        for block_index in range(num_blocks):
-            hasher = hashlib.blake2b(key, digest_size=self.DIGEST_BYTES)
-            hasher.update(data[block_index * block_bytes : (block_index + 1) * block_bytes])
-            key = hasher.digest()
-            list_keys.append(key)
-        return list_keys
+        """`PrefixKeys.after` with this index's blocks."""
+        return PrefixKeys.after(list_known_keys, list_tail_ids, self._block_tokens)
 
     @property
     def block_tokens(self) -> int:
@@ -209,12 +223,31 @@ class PrefillBalancer:
                 affinity_rank=None,
                 list_keys=[],
             )
-        hit = self._index.look_up(list_token_ids)
+        return self.plan_keys(self._index.keys(list_token_ids), prompt_tokens)
+
+    def plan_keys(self, list_keys: list[bytes], prompt_tokens: int) -> PrefillPlan:
+        """`plan` for a prompt whose block keys are known; none without an index (`block_tokens`)."""
+        if self._index is None:
+            return PrefillPlan(
+                tokens=prompt_tokens,
+                affinity_rank=None,
+                list_keys=[],
+            )
+        hit = self._index.look_up_keys(list_keys)
         return PrefillPlan(
             tokens=max(1, prompt_tokens - hit.hit_tokens),
             affinity_rank=hit.rank if self._affinity_slack_tokens is not None else None,
             list_keys=hit.list_keys,
         )
+
+    def block_tokens(self) -> int | None:
+        """The tokens of the blocks whose keys `plan_keys` and `record_answer_keys` take, None without an index."""
+        return None if self._index is None else self._index.block_tokens
+
+    def record_answer_keys(self, list_keys: Sequence[bytes]) -> None:
+        """`record_answer` for a prompt and answer whose block keys are known."""
+        if self._index is not None:
+            self._index.record(list_keys=list_keys, rank=None)
 
     def assign(self, plan: PrefillPlan) -> int:
         """Choose a request's prompt rank and charge it the request's tokens to compute.
