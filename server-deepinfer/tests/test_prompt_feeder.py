@@ -4,15 +4,20 @@ waiting requests; the rest wait in order in the rank's PromptFeeder. An abort of
 The loop tests run the real EngineRank._run against a fake engine (no GPU): `_config.create_llm` and the few deepinfer
 imports the loop makes are stubbed.
 """
+import pickle
 import queue
 import sys
 import threading
 import time
 import types
+from array import array
+from dataclasses import replace
 
 import pytest
 
-from deepinfer_server.engine_rank import AbortCommand, AddCommand, EngineRank, PrefillEvent, PromptFeeder, RankConfig, TokenEvent
+from deepinfer_server.engine_rank import (
+    AbortCommand, AddCommand, EngineRank, FrontEvents, FrontRequestId, PrefillEvent, PromptFeeder, RankConfig, TokenEvent
+)
 
 
 def add(request_id: str, num_tokens: int = 10) -> AddCommand:
@@ -132,7 +137,7 @@ def stubs(monkeypatch: pytest.MonkeyPatch):
 
 
 def run_rank(stubs, monkeypatch, commands, *, intake: bool, per_step: int, cap: int | None = None, settle_s: float = 1.5,
-             engine_cls=None):
+             engine_cls=None, is_fronted: bool = False):
     """Start the real loop on a prompt rank, put the commands, let it run, and return (engine, events)."""
     monkeypatch.setenv("DEEPINFER_RANK_INTAKE", "1" if intake else "0")
     if cap is not None:
@@ -146,7 +151,7 @@ def run_rank(stubs, monkeypatch, commands, *, intake: bool, per_step: int, cap: 
     rank = EngineRank(
         config=RankConfig(deepinfer_root="/nonexistent", model_path="/nonexistent", dp_size=1, max_model_len=1024,
                           max_num_seqs=4, max_num_batched_tokens=512, gpu_memory_utilization=0.5,
-                          pd_role=EngineRank.ROLE_PROMPT),
+                          pd_role=EngineRank.ROLE_PROMPT, is_fronted=is_fronted),
         dp_rank=0, inbox=inbox, outbox=outbox)
     monkeypatch.setattr(rank, "_token_event", lambda *a, **k: TokenEvent(request_id=a[2], token_id=7, is_finished=True,
                                                                          finish_reason="stop", prompt_len=1))
@@ -166,6 +171,23 @@ def test_loop_adds_every_request_in_order(stubs, monkeypatch, intake: bool) -> N
     assert engine.list_added == [c.request_id for c in commands]
     prefilled = [e.request_id for e in events if isinstance(e, PrefillEvent)]
     assert prefilled == [c.request_id for c in commands]
+
+
+def test_loop_sorts_its_events_by_front(stubs, monkeypatch) -> None:
+    """What the real loop reports reaches each front whole and in order, and the service's own requests apart."""
+    list_ids = [f"warmup-{index}" if index % 4 == 3 else FrontRequestId.of(index % 4, index, "r") for index in range(200)]
+    commands = [replace(add(request_id), list_token_ids=array("i", [index, 2, 3])) for index, request_id in enumerate(list_ids)]
+    engine, events = run_rank(stubs, monkeypatch, commands, intake=True, per_step=8, is_fronted=True)
+    assert engine.list_added == list_ids
+    map_seen = {None: [event for event in events if isinstance(event, (PrefillEvent, TokenEvent))], 0: [], 1: [], 2: []}
+    for event in events:
+        if isinstance(event, FrontEvents):
+            for serial, payload in event.map_payloads.items():
+                map_seen[serial].extend(pickle.loads(payload))
+    for serial, list_seen in map_seen.items():
+        list_own = [request_id for request_id in list_ids if FrontRequestId.serial(request_id) == serial]
+        assert [event.request_id for event in list_seen if isinstance(event, PrefillEvent)] == list_own
+        assert [event.request_id for event in list_seen if isinstance(event, TokenEvent)] == list_own
 
 
 def test_loop_with_intake_never_lets_more_than_the_cap_wait_in_the_engine(stubs, monkeypatch) -> None:
