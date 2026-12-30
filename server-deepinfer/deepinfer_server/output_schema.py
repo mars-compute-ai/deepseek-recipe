@@ -1,9 +1,11 @@
 """The JSON Schemas a request's answer is held to: what of them the engine can enforce, and the grammar of strict tools.
 
 DeepInfer compiles a request's constraint with xgrammar and ends the request at once, with an empty answer, when it
-does not compile. xgrammar refuses schemas DeepSeek's API takes: regular expressions with `\\b`, `\\p{L}` or a
-backreference, an empty `enum`, a `$ref` to nothing. DeepSeek's API answers those, enforcing what it can (12-12 vendor
-comparison), so a schema is tried here first and the engine gets only what compiles.
+does not compile. xgrammar refuses schemas DeepSeek's API takes, such as an empty `enum` or a `$ref` to nothing.
+DeepSeek's API answers those, so a schema is tried here first and the engine gets only what compiles.
+
+No `pattern` is enforced, in a JSON answer or in a strict tool: what one costs xgrammar 0.2.9 does not show in it. The
+model reads every pattern in the prompt.
 
 xgrammar is imported on first use, never with this module: the engine's rank processes import the service's modules
 before they set up their environment, and xgrammar brings torch with it. `preload` imports it when the service starts.
@@ -12,7 +14,6 @@ before they set up their environment, and xgrammar brings torch with it. `preloa
 import json
 import logging
 import re
-from collections.abc import Callable
 from functools import lru_cache
 from urllib.parse import unquote
 
@@ -47,7 +48,7 @@ class OutputSchema:
             schema: the schema as JSON text
 
         Returns:
-            the schema as written when it compiles; else without the patterns that do not; else any JSON
+            the schema without its `pattern`s, as written when it has none; any JSON when that does not compile
         """
         if len(schema) > cls.MAX_CACHED_CHARS:
             return cls._enforceable(schema)
@@ -60,47 +61,63 @@ class OutputSchema:
 
     @classmethod
     def _enforceable(cls, schema: str) -> str:
+        usable = json.loads(schema)
+        num_patterns = cls._drop_patterns(usable)
+        if num_patterns:
+            logging.getLogger(cls.LOGGER_NAME).warning(
+                "a JSON answer's schema with %d patterns, which are not enforced", num_patterns
+            )
+            schema = json.dumps(usable)
         if cls._compiles_as_json(schema):
             return schema
-        usable = cls.reduce(json.loads(schema), lambda reduced: cls._compiles_as_json(json.dumps(reduced)))
-        return cls.ANY_JSON if usable is True else json.dumps(usable)
+        cls.log_not_enforced()
+        return cls.ANY_JSON
 
     @classmethod
-    def reduce(cls, schema: dict | bool, compiles: Callable[[dict | bool], bool]) -> dict | bool:
-        """What is left to enforce of a schema that does not compile.
-
-        Args:
-            schema: the schema
-            compiles: whether the engine can compile a schema
-
-        Returns:
-            the schema without the `pattern`s that do not compile when that is enough, else True, which any value meets
-        """
-        reduced = cls._without_bad_patterns(schema)
-        is_reduced_enough = compiles(reduced)
-        logging.getLogger(cls.LOGGER_NAME).warning(
-            "a request's JSON Schema does not compile; enforcing %s",
-            "it without the patterns that do not" if is_reduced_enough else "none of it",
-        )
-        return reduced if is_reduced_enough else True
+    def log_not_enforced(cls) -> None:
+        """Log that nothing of a schema is enforced; the schema is the caller's and stays out of the log."""
+        logging.getLogger(cls.LOGGER_NAME).warning("a request's JSON Schema does not compile; enforcing none of it")
 
     @classmethod
-    def _without_bad_patterns(cls, schema):
-        """A copy of `schema` without the `pattern`s xgrammar cannot compile, in every schema it holds."""
-        if not isinstance(schema, dict):
-            return schema
-        map_result = {}
-        for keyword, value in schema.items():
-            if keyword == "pattern" and isinstance(value, str) and not cls._compiles_as_regex(value):
+    def _drop_patterns(cls, schema: dict | bool) -> int:
+        """Take every `pattern` off a schema, in place, in each schema it holds or refers to; how many there were."""
+        num_patterns = 0
+        list_pending = [schema]
+        set_seen = set()
+        while list_pending:
+            node = list_pending.pop()
+            if not isinstance(node, dict) or id(node) in set_seen:
                 continue
-            if keyword in cls.SET_SCHEMA_KEYWORDS:
-                value = cls._without_bad_patterns(value)
-            elif keyword in cls.SET_LIST_KEYWORDS and isinstance(value, list):
-                value = [cls._without_bad_patterns(item) for item in value]
-            elif keyword in cls.SET_MAP_KEYWORDS and isinstance(value, dict):
-                value = {name: cls._without_bad_patterns(item) for name, item in value.items()}
-            map_result[keyword] = value
-        return map_result
+            set_seen.add(id(node))
+            if not isinstance(node.get("pattern", {}), dict):
+                # an object is a property called `pattern`, where a reference names a `properties` map
+                del node["pattern"]
+                num_patterns += 1
+            for keyword, value in node.items():
+                if keyword in cls.SET_LIST_KEYWORDS and isinstance(value, list):
+                    list_pending += value
+                elif keyword in cls.SET_MAP_KEYWORDS and isinstance(value, dict):
+                    list_pending += value.values()
+                elif keyword in cls.SET_SCHEMA_KEYWORDS:
+                    list_pending.append(value)
+            list_pending.append(cls.referenced(schema, node.get("$ref")))
+        return num_patterns
+
+    @staticmethod
+    def referenced(schema: dict | bool, reference) -> dict | bool | None:
+        """The part of `schema` that a `$ref` inside it names (`#` and a JSON pointer), or None."""
+        if not isinstance(reference, str) or not (reference == "#" or reference.startswith("#/")):
+            return None
+        node = schema
+        for step in unquote(reference[1:]).split("/")[1:]:
+            step = step.replace("~1", "/").replace("~0", "~")
+            if isinstance(node, dict) and step in node:
+                node = node[step]
+            elif isinstance(node, list) and re.fullmatch(r"[0-9]{1,9}", step) and int(step) < len(node):
+                node = node[int(step)]
+            else:
+                return None
+        return node
 
     @staticmethod
     def _compiles_as_json(schema: str) -> bool:
@@ -109,16 +126,6 @@ class OutputSchema:
         try:
             # as DeepInfer compiles it; xgrammar raises RuntimeError and its own subclasses of it
             xgrammar.Grammar.from_json_schema(schema, strict_mode=True)
-        except RuntimeError:
-            return False
-        return True
-
-    @staticmethod
-    def _compiles_as_regex(pattern: str) -> bool:
-        import xgrammar  # noqa: PLC0415
-
-        try:
-            xgrammar.Grammar.from_regex(pattern)
         except RuntimeError:
             return False
         return True
@@ -188,7 +195,8 @@ class StrictTools:
             num_long += num_long_here
             num_patterns += num_patterns_here
             if not cls._compiles_as_parameters(schema):
-                schema = OutputSchema.reduce(schema, cls._compiles_as_parameters)
+                OutputSchema.log_not_enforced()
+                schema = True
             list_tags.append({
                 "type": "tag",
                 "begin": f'<{cls.DSML} invoke name="{function["name"]}">\n',
@@ -238,7 +246,7 @@ class StrictTools:
     def _loosen_texts(cls, schema: dict | bool) -> tuple[int, int]:
         """Take the rules of text that xgrammar enforces slowly or loosely off a tool's schema, in place.
 
-        No `pattern` is enforced: what one costs xgrammar 0.2.9 does not show in it.
+        No `pattern` is enforced, as in a JSON answer.
 
         A parameter's own value and its name stand in the call as plain text, which ends at a tag. There xgrammar is
         slow with a length limit as well (mlc-ai/xgrammar#1094), and lets a text with a limit, or with some formats, run
@@ -284,24 +292,8 @@ class StrictTools:
                         list_pending += [(member, inner_place) for member in value.values()]
                 elif keyword in OutputSchema.SET_SCHEMA_KEYWORDS:
                     list_pending.append((value, inner_place))
-            list_pending.append((cls._referenced(schema, node.get("$ref")), place))
+            list_pending.append((OutputSchema.referenced(schema, node.get("$ref")), place))
         return num_long, num_patterns
-
-    @staticmethod
-    def _referenced(schema: dict | bool, reference) -> dict | bool | None:
-        """The part of `schema` that a `$ref` inside it names (`#` and a JSON pointer), or None."""
-        if not isinstance(reference, str) or not (reference == "#" or reference.startswith("#/")):
-            return None
-        node = schema
-        for step in unquote(reference[1:]).split("/")[1:]:
-            step = step.replace("~1", "/").replace("~0", "~")
-            if isinstance(node, dict) and step in node:
-                node = node[step]
-            elif isinstance(node, list) and re.fullmatch(r"[0-9]{1,9}", step) and int(step) < len(node):
-                node = node[int(step)]
-            else:
-                return None
-        return node
 
     @classmethod
     def _parameters(cls, schema: dict | bool) -> dict:

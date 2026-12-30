@@ -177,9 +177,9 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 - **A schema the engine cannot compile no longer gives an empty answer.** A `json_schema` format, or a Messages
   `output_config.format`, with a `pattern` the engine's grammar library does not support (`\b`, `\p{L}`, a
   backreference) was answered 200 with no text, strict or not; so were an empty `enum`, a field whose schema is `false`,
-  and a draft-07 `items` list. The service now tries the schema first: it leaves out the patterns that do not compile,
-  and when that is not enough the answer is any JSON. DeepSeek's API answers these too, except the `items` list, which
-  it refuses.
+  and a draft-07 `items` list. The service now leaves the patterns out (below) and
+  tries the schema first; when that does not compile the answer is any JSON. DeepSeek's API answers these too, except
+  the `items` list, which it refuses.
 
 - **Tools with `strict: true` are held to their schemas** when the model decides to call one, and when a call is
   forced, in Chat and Responses. The answer may still be text; inside a tool call the engine only lets the model write
@@ -194,8 +194,12 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
   wrong parameter pass as part of a text with a length limit when a right one followed; what follows such a text is now
   held to the schema. For the same reason a text parameter is held to a `format` only when it is `date`, `date-time`,
   `duration`, `email`, `hostname`, `ipv4`, `ipv6`, `time`, `uri`, `uri-reference` or `uuid`. Length limits and formats
-  of text inside an object or a list stay enforced, unless a text parameter shares the definition. The schema of a
-  `json_schema` format is enforced as before.
+  of text inside an object or a list stay enforced, unless a text parameter shares the definition.
+
+- **A JSON answer is no longer held to a `pattern`** in the schema of a `json_schema` format or of a Messages
+  `output_config.format`, as in strict tools. The model still reads it in the prompt. Everything else in the schema stays
+  enforced: types, `enum`, `const`, required and unknown fields, nesting, counts, length limits and formats. DeepSeek's
+  API enforces none of a JSON answer's schema.
 
 - **More schemas are accepted**, as on DeepSeek's API, strict or not: a `pattern` that is no valid regular expression, a
   `$ref` that finds no target, an unknown `$schema`, and tool parameters without `type: "object"` at the top (`{}`, a

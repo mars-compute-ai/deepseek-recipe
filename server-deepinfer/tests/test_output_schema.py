@@ -56,40 +56,83 @@ TEXT = {"type": "string"}
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses", "messages"])
 @pytest.mark.parametrize("strict", [True, False], ids=["strict", "not_strict"])
-@pytest.mark.parametrize("pattern", [r"\bfoo\b", r"^\p{L}+$", r"^(a)\1$", "("],
-                         ids=["word_boundary", "any_letter", "backreference", "malformed"])
-def test_a_pattern_the_engine_cannot_compile_is_left_out(protocol: str, strict: bool, pattern: str) -> None:
-    """The engine ended such an answer at once: 200 with no text. DeepSeek's API answers, so only the pattern goes."""
+@pytest.mark.parametrize("pattern", ["^[0-9]{3}$", "^.{1,4000}$", r"\bfoo\b", r"^\p{L}+$", r"^(a)\1$", "("],
+                         ids=["digits", "counted", "word_boundary", "any_letter", "backreference", "malformed"])
+def test_a_pattern_is_left_out(protocol: str, strict: bool, pattern: str) -> None:
+    """Some are slow, and with some that do not compile the engine ended the answer at once. The other rules stay."""
     schema = field({"type": "string", "pattern": pattern, "minLength": 2}, additionalProperties=False)
     assert engine_schema(schema, protocol, strict) == field({"type": "string", "minLength": 2}, additionalProperties=False)
 
 
-def test_only_patterns_that_do_not_compile_are_left_out() -> None:
+def test_patterns_are_left_out_in_every_place() -> None:
     """In every place a schema can stand; a property called `pattern` and a value that looks like a schema are kept."""
-    bad, good = {"type": "string", "pattern": r"\bx"}, {"type": "string", "pattern": "^x+$"}
+    def schema(text: dict) -> dict:
+        return {
+            "type": "object",
+            "properties": {
+                "pattern": text,
+                "a": {"type": "array", "items": text},
+                "b": {"anyOf": [text, {"type": "null"}]},
+                "c": {"$ref": "#/$defs/C"},
+                "d": {"const": {"pattern": "^x+$"}},
+                "e": {"$ref": "#/components/a~1b%20c"},
+                "f": {"type": "array", "prefixItems": [text], "items": False},
+                "g": {"type": "object", "patternProperties": {"^x": text}, "additionalProperties": False},
+                "h": {"$ref": "#"},
+            },
+            "required": ["pattern", "d"],
+            "$defs": {"C": {"type": "object", "additionalProperties": text}},
+            "components": {"a/b c": text},
+        }
+
+    assert engine_schema(schema({"type": "string", "pattern": "^x+$"})) == schema(TEXT)
+
+
+def test_a_reference_to_the_properties_keeps_one_called_pattern() -> None:
+    schema = {"type": "object", "properties": {"pattern": TEXT}, "$defs": {"P": {"$ref": "#/properties"}}}
+    assert engine_schema(schema) == schema
+
+
+def test_everything_but_the_pattern_is_enforced(compiler) -> None:
     schema = {
         "type": "object",
         "properties": {
-            "pattern": bad,
-            "a": {"type": "array", "items": bad},
-            "b": {"anyOf": [bad, good, {"type": "null"}]},
-            "c": {"$ref": "#/$defs/C"},
-            "d": {"const": {"pattern": r"\bx"}},
+            "code": {"type": "string", "pattern": "^[A-Z]{3}$", "maxLength": 5},
+            "kind": {"enum": ["a", "b"]},
+            "count": {"type": "integer"},
+            "day": {"type": "string", "format": "date"},
+            "tags": {"type": "array", "items": {"type": "string", "pattern": "^#"}, "minItems": 1, "maxItems": 2},
         },
-        "$defs": {"C": {"type": "object", "additionalProperties": bad}},
+        "required": ["code", "kind", "count", "day", "tags"],
+        "additionalProperties": False,
     }
-    expected = {
-        "type": "object",
-        "properties": {
-            "pattern": TEXT,
-            "a": {"type": "array", "items": TEXT},
-            "b": {"anyOf": [TEXT, good, {"type": "null"}]},
-            "c": {"$ref": "#/$defs/C"},
-            "d": {"const": {"pattern": r"\bx"}},
-        },
-        "$defs": {"C": {"type": "object", "additionalProperties": TEXT}},
-    }
-    assert engine_schema(schema) == expected
+    grammar = str(xgrammar.Grammar.from_json_schema(json.dumps(engine_schema(schema)), strict_mode=True))
+    good = {"code": "ABC", "kind": "a", "count": 1, "day": "2026-12-24", "tags": ["#x"]}
+
+    def is_answer(value: dict) -> bool:
+        return is_allowed(compiler, grammar, json.dumps(value))
+
+    assert is_answer(good)
+    assert is_answer({**good, "code": "abc", "tags": ["x"]})
+    for wrong in ({"code": "ABCDEF"}, {"kind": "c"}, {"count": "1"}, {"day": "24-12-2026"}, {"tags": []},
+                  {"tags": ["#a", "#b", "#c"]}, {"extra": 1}):
+        assert not is_answer({**good, **wrong}), wrong
+    for name in good:
+        assert not is_answer({key: value for key, value in good.items() if key != name}), name
+
+
+def test_the_model_still_reads_the_patterns_of_a_json_answer(caplog) -> None:
+    def prompt(text: dict) -> list[int]:
+        spy = SpyBackend()
+        assert post(spy, "chat_completions", format_body("chat_completions", field(text))).status_code == 200
+        return spy.list_requests[-1].list_token_ids
+
+    list_texts = [TEXT, {**TEXT, "pattern": "^.{1,4321}$"}, {**TEXT, "pattern": "^.{1,4322}$"}]
+    list_prompts = [prompt(text) for text in list_texts]
+    assert len(list_prompts[0]) < len(list_prompts[1])
+    assert list_prompts[1] != list_prompts[2]
+    assert "a JSON answer's schema with 1 patterns, which are not enforced" in caplog.text
+    assert "4321" not in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -111,14 +154,14 @@ def test_any_json_when_the_rest_does_not_compile_either(schema) -> None:
 @pytest.mark.parametrize(
     "schema",
     [
-        field({"type": "string", "pattern": "^[0-9]{3}$"}),
+        field({"type": "string", "minLength": 2, "maxLength": 4000, "format": "email"}),
         field({"$ref": "#/$defs/M"}, **{"$defs": {"M": TEXT}}),
         {"type": "object"},
         True,
     ],
-    ids=["pattern", "ref", "object", "true"],
+    ids=["text", "ref", "object", "true"],
 )
-def test_a_schema_that_compiles_reaches_the_engine_as_written(schema) -> None:
+def test_a_schema_without_patterns_reaches_the_engine_as_written(schema) -> None:
     assert engine_schema(schema) == schema
 
 
@@ -381,8 +424,9 @@ def test_a_name_or_a_value_that_looks_like_a_rule_is_kept() -> None:
 
 
 @pytest.mark.parametrize("schema", [LIMITED_TEXT, field(LIMITED_TEXT)], ids=["text", "object"])
-def test_the_schema_of_a_json_answer_keeps_every_rule(schema: dict) -> None:
-    assert engine_schema(schema, strict=True) == schema
+def test_the_schema_of_a_json_answer_loses_only_its_pattern(schema: dict) -> None:
+    text = {keyword: value for keyword, value in LIMITED_TEXT.items() if keyword != "pattern"}
+    assert engine_schema(schema, strict=True) == (text if schema is LIMITED_TEXT else field(text))
 
 
 def test_the_model_still_reads_the_rules_that_are_left_out(caplog) -> None:
