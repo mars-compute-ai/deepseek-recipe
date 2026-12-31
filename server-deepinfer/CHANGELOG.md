@@ -9,6 +9,12 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ### Added
 
+- **The access log says what an answer is held to.** A request whose answer follows a grammar adds `so` (its kind:
+  `tool_grammar`, `json_schema`, `json_object` or `regex`) and `so_fingerprint` (the first 16 hex digits of the
+  SHA-256 of what the engine compiles) to its access line. The first time a process sees a fingerprint it logs one
+  `structured output <fingerprint>: <kind>, {...}` line with the shape: sizes, nesting and counts of keywords, known
+  formats and long length limits, without any name, value or text of the schema. With the engine's own per-request
+  mask timing this tells which grammar makes the CPU mask step slow.
 - **Several processes can take and answer the requests.** With `--front-processes N` (or
   `DEEPINFER_SERVER_FRONT_PROCESSES=N`) N processes share the port; each accepts, prepares and answers requests with an
   event loop and an interpreter lock of its own. The process that is started keeps the engine and chooses each
