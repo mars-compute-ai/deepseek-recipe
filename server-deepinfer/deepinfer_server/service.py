@@ -51,6 +51,7 @@ from deepinfer_server.body_location import StringValue
 from deepinfer_server.forced_tools import ForcedToolChoice
 from deepinfer_server.latest_reminder import LatestReminders
 from deepinfer_server.output_schema import OutputSchema
+from deepinfer_server.structured_output_log import StructuredOutputLog
 from deepinfer_server.output_schema import StrictTools
 from deepinfer_server.thinking_usage import ThinkingTokens
 
@@ -579,6 +580,7 @@ class Service:
         # clients supply image URLs, so the fetcher connects only to public addresses
         self._image_fetcher = ReqwestImageFetcher().with_destination_filter(DestinationFilter.allows)
         self._logger = logging.getLogger(self.LOGGER_NAME)
+        self._structured_output_log = StructuredOutputLog()
         self._preparation: PreparationPool | None = None
 
     def preparation_config(self) -> ServiceConfig:
@@ -773,6 +775,7 @@ class Service:
             map_log["prepare_wait_seconds"] = round(prepared.wait_seconds, 4)
         map_log["prompt_tokens"] = prepared.generation.prompt_tokens
         map_log["stream"] = prepared.conversation_request.stream
+        self._structured_output_log.add(map_log, prepared.generation)
         held_time = None
         if hold_id is not None:
             # nothing reaches the backend before the admitting gateway's go
