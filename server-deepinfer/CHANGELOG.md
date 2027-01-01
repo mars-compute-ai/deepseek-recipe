@@ -7,6 +7,14 @@ The recipe's own crates and Python package keep theirs in the repository's `CHAN
 
 ## Unreleased
 
+### Fixed
+
+- **A forced tool call no longer slows the engine while it writes a JSON string.** Inside a string of an object, array
+  or untyped parameter of a forced call, xgrammar took about 50 ms to fill each mask, about 300 ms an engine step with
+  draft tokens, and every request in the engine waited for it. The string's rules now end at the closing quote and
+  write their letters and escapes in place; a mask there takes about as long as in a text value. They allow exactly
+  the same strings as before.
+
 ### Added
 
 - **The access log says what an answer is held to.** A request whose answer follows a grammar adds `so` (its kind:
