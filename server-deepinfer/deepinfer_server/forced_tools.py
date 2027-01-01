@@ -10,6 +10,12 @@ model's DSML tool-call block over the allowed tools.
 import json
 from dataclasses import dataclass
 
+# a JSON string's letters (no "<"; after "<" no "/"; after "</" no "｜") and an escape, as the string rules write them
+_PLAIN = '[^"\\\\\\x00-\\x1f<]'
+_PLAIN_NO_SLASH = '[^"\\\\\\x00-\\x1f</]'
+_PLAIN_NO_BAR = '[^"\\\\\\x00-\\x1f<｜]'
+_ESCAPE = '("\\\\" (["\\\\/bfnrt] | "u" hex hex hex hex))'
+
 
 @dataclass(frozen=True)
 class ForcedParameter:
@@ -238,15 +244,16 @@ class ForcedToolChoice:
         "json ::= object | array | string | number | \"true\" | \"false\" | \"null\"",
         'object ::= "{" ws (string ws ":" ws json ws ("," ws string ws ":" ws json ws)*)? "}"',
         'array ::= "[" ws (json ws ("," ws json ws)*)? "]"',
-        # a JSON string, which like a text value may not hold the closing tag: after "<", then "</", "｜" may not follow
-        'string ::= "\\"" string_char "\\""',
-        'string_char ::= "" | string_plain string_char | "<" string_after_lt',
-        'string_after_lt ::= "" | "<" string_after_lt | "/" string_after_slash | string_plain_no_slash string_char',
-        'string_after_slash ::= "" | "<" string_after_lt | string_plain_no_bar string_char',
-        'string_plain ::= [^"\\\\\\x00-\\x1f<] | escape',
-        'string_plain_no_slash ::= [^"\\\\\\x00-\\x1f</] | escape',
-        'string_plain_no_bar ::= [^"\\\\\\x00-\\x1f<｜] | escape',
-        'escape ::= "\\\\" (["\\\\/bfnrt] | "u" hex hex hex hex)',
+        # a JSON string, which like a text value may not hold the closing tag: after "<", then "</", "｜" may not follow.
+        # Each rule ends at the closing quote and writes its letters and escapes in place: with an empty end and the
+        # letters in rules of their own (the same strings), xgrammar took ~50 ms a mask inside a string, not ~0.03 ms
+        'string ::= "\\"" string_char',
+        f'string_char ::= "\\"" | {_PLAIN} string_char | {_ESCAPE} string_char | "<" string_after_lt',
+        (
+            f'string_after_lt ::= "\\"" | "<" string_after_lt | "/" string_after_slash | {_PLAIN_NO_SLASH} string_char'
+            f" | {_ESCAPE} string_char"
+        ),
+        f'string_after_slash ::= "\\"" | "<" string_after_lt | {_PLAIN_NO_BAR} string_char | {_ESCAPE} string_char',
         "hex ::= [0-9a-fA-F]",
         'int ::= "0" | [1-9] [0-9]*',
         'number ::= "-"? int ("." [0-9]+)? ([eE] [+-]? [0-9]+)?',
